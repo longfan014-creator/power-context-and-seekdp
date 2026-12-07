@@ -1,0 +1,189 @@
+diff --git a/src/sql/engine/expr/ob_expr_tokenize.cpp b/src/sql/engine/expr/ob_expr_tokenize.cpp
+index bdba98be..f683a0df 100644
+--- a/src/sql/engine/expr/ob_expr_tokenize.cpp
++++ b/src/sql/engine/expr/ob_expr_tokenize.cpp
+@@ -50,6 +50,149 @@ ObExprTokenize::ObExprTokenize(common::ObIAllocator &alloc)
+ 
+ ObExprTokenize::~ObExprTokenize() {}
+ 
++namespace
++{
++// TOKENIZE is a pure function of (text, text collation, inner parser name, normalized parser
++// properties, output mode): the built-in parsers read only the input and dictionaries / stopword
++// lists compiled into the binary (ObIKFTParser::should_read_newest_table() is always false), and
++// the properties are already normalized by reform_parser_properties(). Each thread therefore
++// keeps the serialized JSON of its last few successful calls and returns a byte-identical copy
++// for a repeated input. parse_param() (argument checks, dictionary loading) still runs on every
++// call, and failures are never cached, so error reporting is unchanged.
++struct ObTokenizeResultCache
++{
++  static constexpr int64_t SLOT_CNT = 4;
++  static constexpr int64_t MAX_KEY_LEN = 16L * 1024;
++  static constexpr int64_t MAX_RESULT_LEN = 64L * 1024;
++
++  struct Slot
++  {
++    char *buf_;
++    int64_t cap_;
++    bool valid_;
++    int32_t mode_;
++    ObCollationType coll_;
++    int64_t text_len_;
++    int64_t name_len_;
++    int64_t props_len_;
++    int64_t res_len_;
++  };
++
++  struct Key
++  {
++    ObString text_;
++    ObString name_;
++    ObString props_;
++    ObCollationType coll_;
++    int32_t mode_;
++  };
++
++  Slot slots_[SLOT_CNT];
++  int64_t next_;
++
++  ObTokenizeResultCache() : next_(0) { MEMSET(slots_, 0, sizeof(slots_)); }
++  ~ObTokenizeResultCache()
++  {
++    for (int64_t i = 0; i < SLOT_CNT; ++i) {
++      if (nullptr != slots_[i].buf_) {
++        ob_free(slots_[i].buf_);
++        slots_[i].buf_ = nullptr;
++      }
++    }
++  }
++
++  static bool key_cacheable(const Key &key)
++  {
++    return key.text_.length() + key.name_.length() + key.props_.length() <= MAX_KEY_LEN;
++  }
++
++  static bool match(const Slot &s, const Key &key)
++  {
++    const ObString &text = key.text_;
++    const ObString &name = key.name_;
++    const ObString &props = key.props_;
++    bool hit = s.valid_
++        && s.text_len_ == text.length()
++        && s.name_len_ == name.length()
++        && s.props_len_ == props.length()
++        && s.mode_ == key.mode_
++        && s.coll_ == key.coll_;
++    const char *p = s.buf_;
++    if (hit && s.text_len_ > 0) {
++      hit = (0 == MEMCMP(p, text.ptr(), s.text_len_));
++    }
++    p += s.text_len_;
++    if (hit && s.name_len_ > 0) {
++      hit = (0 == MEMCMP(p, name.ptr(), s.name_len_));
++    }
++    p += s.name_len_;
++    if (hit && s.props_len_ > 0) {
++      hit = (0 == MEMCMP(p, props.ptr(), s.props_len_));
++    }
++    return hit;
++  }
++
++  bool get(const Key &key, ObString &res) const
++  {
++    bool hit = false;
++    if (key_cacheable(key)) {
++      for (int64_t i = 0; !hit && i < SLOT_CNT; ++i) {
++        const Slot &s = slots_[i];
++        if (match(s, key)) {
++          res.assign_ptr(s.buf_ + s.text_len_ + s.name_len_ + s.props_len_,
++                         static_cast<ObString::obstr_size_t>(s.res_len_));
++          hit = true;
++        }
++      }
++    }
++    return hit;
++  }
++
++  void put(const Key &key, const ObString &res)
++  {
++    if (key_cacheable(key) && res.length() <= MAX_RESULT_LEN) {
++      Slot &s = slots_[next_];
++      next_ = (next_ + 1) % SLOT_CNT;
++      s.valid_ = false;
++      const int64_t need = key.text_.length() + key.name_.length() + key.props_.length()
++                           + res.length();
++      if (need > s.cap_) {
++        if (nullptr != s.buf_) {
++          ob_free(s.buf_);
++          s.buf_ = nullptr;
++          s.cap_ = 0;
++        }
++        const int64_t cap = MAX(need, 1024L);
++        ObMemAttr attr;
++        attr.label_ = "TokenizeResCa";
++        if (nullptr != (s.buf_ = static_cast<char *>(ob_malloc(cap, attr)))) {
++          s.cap_ = cap;
++        }
++      }
++      if (nullptr != s.buf_ && need <= s.cap_) {
++        char *p = s.buf_;
++        s.text_len_ = key.text_.length();
++        s.name_len_ = key.name_.length();
++        s.props_len_ = key.props_.length();
++        s.res_len_ = res.length();
++        if (s.text_len_ > 0) { MEMCPY(p, key.text_.ptr(), s.text_len_); }
++        p += s.text_len_;
++        if (s.name_len_ > 0) { MEMCPY(p, key.name_.ptr(), s.name_len_); }
++        p += s.name_len_;
++        if (s.props_len_ > 0) { MEMCPY(p, key.props_.ptr(), s.props_len_); }
++        p += s.props_len_;
++        if (s.res_len_ > 0) { MEMCPY(p, res.ptr(), s.res_len_); }
++        s.mode_ = key.mode_;
++        s.coll_ = key.coll_;
++        s.valid_ = true;
++      }
++    }
++  }
++};
++
++thread_local ObTokenizeResultCache tokenize_result_cache;
++} // namespace
++
+ int ObExprTokenize::eval_tokenize(const ObExpr &expr, ObEvalCtx &ctx, ObDatum &expr_datum)
+ {
+   int ret = OB_SUCCESS;
+@@ -59,12 +202,34 @@ int ObExprTokenize::eval_tokenize(const ObExpr &expr, ObEvalCtx &ctx, ObDatum &e
+ 
+   ObIJsonBase *json_result = nullptr;
+   TokenizeParam param;
++  ObString cached_res;
++  ObTokenizeResultCache::Key cache_key;
+ 
+   // check param num, which is checked in ObExprOperator::calc_result_typeN.
+   if (OB_UNLIKELY(expr.arg_cnt_ < 1 || expr.arg_cnt_ > 3)) {
+     ret = OB_INVALID_ARGUMENT;
+   } else if (OB_FAIL(parse_param(expr, ctx, temp_allocator, param))) {
++  } else {
++    cache_key.text_ = param.fulltext_;
++    cache_key.name_ = param.parser_name_;
++    cache_key.props_ = param.properties_;
++    cache_key.coll_ = param.meta_.get_collation_type();
++    cache_key.mode_ = static_cast<int32_t>(param.output_mode_);
++  }
++
++  if (OB_FAIL(ret)) {
++  } else if (tokenize_result_cache.get(cache_key, cached_res)) {
++    if (OB_FAIL(ObJsonExprHelper::pack_json_str_res(expr, ctx, expr_datum, cached_res))) {
++    }
+   } else if (OB_FAIL(tokenize_fulltext(param, param.output_mode_, temp_allocator, json_result))) {
++  } else if (OB_NOT_NULL(json_result) && !json_result->is_bin()) {
++    // Same steps as ObJsonExprHelper::pack_json_res() for a tree document.
++    ObString raw;
++    if (OB_FAIL(share::ObJsonWrapper::get_raw_binary(json_result, raw, &temp_allocator))) {
++    } else if (OB_FAIL(ObJsonExprHelper::pack_json_str_res(expr, ctx, expr_datum, raw))) {
++    } else {
++      tokenize_result_cache.put(cache_key, raw);
++    }
+   } else if (OB_FAIL(ObJsonExprHelper::pack_json_res(expr,
+                                                      ctx,
+                                                      temp_allocator,

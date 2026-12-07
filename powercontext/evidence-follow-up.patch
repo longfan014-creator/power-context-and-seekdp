@@ -1,0 +1,648 @@
+diff --git a/src/powercontext/builtin/runtime/evidence_selection.py b/src/powercontext/builtin/runtime/evidence_selection.py
+index 0885f9f71af4824ad7b4295a586309f580a27e8f..fafb1c6fd6ce1669943436151f5283363b2cc6b4 100644
+--- a/src/powercontext/builtin/runtime/evidence_selection.py
++++ b/src/powercontext/builtin/runtime/evidence_selection.py
+@@ -15,10 +15,12 @@ import math
+ import re
+ from collections import Counter
+ from collections.abc import Sequence
+-from dataclasses import dataclass
++from dataclasses import dataclass, field
++from itertools import accumulate, pairwise
+ from typing import TYPE_CHECKING
+ 
+ from powercontext.artifacts import ArtifactAddress
++from powercontext.builtin.runtime.errors import PreparedContextInvariantError
+ from powercontext.builtin.runtime.models import PrepareContextRequest, PreparedContext
+ from powercontext.builtin.runtime.prepared_text import TRUST_POLICY
+ 
+@@ -30,6 +32,8 @@ if TYPE_CHECKING:
+         PreparedMemoryCandidates,
+     )
+ 
++_BEGIN_MARKER = "BEGIN_POWERCONTEXT_PREPARED_CONTEXT_V1"
++_END_MARKER = "END_POWERCONTEXT_PREPARED_CONTEXT_V1"
+ _WORDS = re.compile(r"[^\W_]+", re.UNICODE)
+ _BREAK = re.compile(r"(?<=[.!?。！？])\s+|\n+")  # noqa: RUF001 - Unicode sentence punctuation
+ _STOP = frozenset([
+@@ -61,49 +65,118 @@ _STOP = frozenset([
+     "it",
+     "its",
+ ])
++_PREFIX = 6
++# Neighbouring sentences usually carry the same finding, and later sentences
++# state results and conclusions more often than background or setup.
++_NEIGHBOUR_WEIGHT = 0.25
++_POSITION_WEIGHT = 3.0
++# Every sentence of a relevant entry keeps a little value as surrounding context.
++_CONTEXT_WEIGHT = 0.05
++# Entries that cover more of the query are likelier to hold its evidence, as are
++# entries containing one sentence that matches the query closely.
++_COVERAGE_EXPONENT = 1.0
++_FOCUS_WEIGHT = 0.5
++_REPEAT_SATURATION = 2.0
++_MAX_ANCHORS = 16
++_STRONG_MATCH = 1.0 - 1e-9
++_TITLE_WEIGHT = 0.5
++_PHRASE_WEIGHT = 3.0
++_WIRE_SEPARATORS = ("\u0085", "\u2028", "\u2029")
++# Han, kana and Hangul are written without spaces between words.
++_CJK_RANGES = (
++    ("\u3040", "\u30ff"),
++    ("\u3400", "\u4dbf"),
++    ("\u4e00", "\u9fff"),
++    ("\uac00", "\ud7af"),
++    ("\uf900", "\ufaff"),
++)
++_CJK_CLASS = "".join(f"{low}-{high}" for low, high in _CJK_RANGES)
++_SCRIPT_RUNS = re.compile(f"([{_CJK_CLASS}]+)|([^{_CJK_CLASS}]+)")
++
++
++def _is_cjk(character: str) -> bool:
++    return any(low <= character <= high for low, high in _CJK_RANGES)
++
++
++def _cjk_terms(run: str) -> list[str]:
++    # Unsegmented scripts match on characters and adjacent pairs, as the indexer does.
++    return [*run, *(run[index : index + 2] for index in range(len(run) - 1))]
+ 
+ 
+ def _terms(text: str) -> list[str]:
+-    terms = []
+-    for word in _WORDS.findall(text.casefold()):
+-        if word in _STOP:
+-            continue
+-        # Conservative morphological matching; original text is never altered.
+-        if len(word) > 5 and word.endswith("ies"):
+-            word = word[:-3] + "y"
+-        elif len(word) > 5 and word.endswith("ing"):
+-            word = word[:-3]
+-        elif len(word) > 4 and word.endswith("ed"):
+-            word = word[:-2]
+-        elif len(word) > 4 and word.endswith("s") and not word.endswith(("ss", "is")):
+-            word = word[:-1]
+-        if len(word) > 5 and word.endswith("e"):
+-            word = word[:-1]
+-        terms.append(word)
++    terms: list[str] = []
++    for token in _WORDS.findall(text.casefold()):
++        for cjk, word in _SCRIPT_RUNS.findall(token):
++            if cjk:
++                terms.extend(_cjk_terms(cjk))
++            elif word:
++                terms.extend(_word_terms(word))
+     return terms
+ 
+ 
+-@dataclass(frozen=True)
+-class _Sentence:
++def _word_terms(word: str) -> list[str]:
++    if word in _STOP:
++        return []
++    # Conservative morphological matching; original text is never altered.
++    if len(word) > 5 and word.endswith("ies"):
++        word = word[:-3] + "y"
++    elif len(word) > 5 and word.endswith("ing"):
++        word = word[:-3]
++    elif len(word) > 4 and word.endswith("ed"):
++        word = word[:-2]
++    elif len(word) > 4 and word.endswith("s") and not word.endswith(("ss", "is")):
++        word = word[:-1]
++    if len(word) > 5 and word.endswith("e"):
++        word = word[:-1]
++    # A shared leading stem joins derivations such as deficient/deficiency.
++    return [word if word.isdigit() else word[:_PREFIX]]
++
++
++def _wire_size(character: str) -> int:
++    if character in _WIRE_SEPARATORS:
++        return 6
++    return len(json.dumps(character, ensure_ascii=False)[1:-1].encode("utf-8"))
++
++
++@dataclass
++class _Entry:
+     address: MemoryEntryAddress
+-    original: str
+-    start: int
+-    end: int
+-    terms: Counter[str]
++    text: str
++    # Sentence spans with their evidence density per character.
++    spans: list[tuple[int, int]] = field(default_factory=list)
++    terms: list[Counter[str]] = field(default_factory=list)
++    density: list[float] = field(default_factory=list)
++    # Share of the query's weighted terms present in each sentence.
++    completeness: list[float] = field(default_factory=list)
++    # Adjacent term pairs anywhere in the entry, for phrase-level matching.
++    pairs: set[tuple[str, str]] = field(default_factory=set)
++    wire: list[int] = field(default_factory=list)
++
++    def cost(self, start: int, end: int) -> int:
++        return self.wire[end] - self.wire[start]
++
++    def value(self, start: int, end: int) -> float:
++        return sum(
++            density * (min(end, right) - max(start, left))
++            for (left, right), density in zip(self.spans, self.density, strict=True)
++            if left < end and start < right
++        )
+ 
+ 
+-def _sentences(candidates: Sequence[PreparedMemoryCandidates]) -> list[_Sentence]:
++def _entries(candidates: Sequence[PreparedMemoryCandidates]) -> list[_Entry]:
+     from powercontext.builtin.runtime.prepared_context import MemoryEntryAddress
+ 
+     result = []
+     seen = set()
+     for group in candidates:
++        # The same candidate invariants as the ordinary Memory assembly.
++        if group.hits and group.memory_ref is None:
++            raise PreparedContextInvariantError("memory-ref-missing")
+         for hit in group.hits:
+-            address = MemoryEntryAddress(
+-                memory=ArtifactAddress(scope_id=group.scope_id, artifact=hit.memory_ref),
+-                entry_id=hit.entry_id,
+-                entry_version_id=hit.entry_version_id,
+-            )
++            if hit.memory_ref != group.memory_ref:
++                raise PreparedContextInvariantError("memory-ref-mismatch")
++            if not hit.entry_id.strip() or not hit.entry_version_id.strip() or not hit.text.strip():
++                continue
+             identity = (
+                 group.scope_id,
+                 hit.memory_ref.family,
+@@ -115,56 +188,93 @@ def _sentences(candidates: Sequence[PreparedMemoryCandidates]) -> list[_Sentence
+             if identity in seen:
+                 continue
+             seen.add(identity)
+-            start = 0
+-            for boundary in [*_BREAK.finditer(hit.text), None]:
+-                end = len(hit.text) if boundary is None else boundary.start()
+-                left = start
+-                while left < end and hit.text[left].isspace():
+-                    left += 1
+-                while end > left and hit.text[end - 1].isspace():
+-                    end -= 1
+-                if left < end:
+-                    result.append(_Sentence(address, hit.text, left, end, Counter(_terms(hit.text[left:end]))))
+-                start = len(hit.text) if boundary is None else boundary.end()
++            entry = _Entry(
++                MemoryEntryAddress(
++                    memory=ArtifactAddress(scope_id=group.scope_id, artifact=hit.memory_ref),
++                    entry_id=hit.entry_id,
++                    entry_version_id=hit.entry_version_id,
++                ),
++                hit.text,
++            )
++            _split(entry)
++            if entry.spans:
++                result.append(entry)
+     return result
+ 
+ 
+-def _fragments(selected: Sequence[_Sentence]) -> tuple[PreparedEvidenceFragment, ...]:
+-    from powercontext.builtin.runtime.prepared_context import PreparedEvidenceFragment
++def _split(entry: _Entry) -> None:
++    """Index the entry's sentences, their terms and the wire size of every character."""
++    text = entry.text
++    entry.wire = [0, *accumulate(_wire_size(character) for character in text)]
++    start = 0
++    for boundary in [*_BREAK.finditer(text), None]:
++        end = len(text) if boundary is None else boundary.start()
++        left = start
++        while left < end and text[left].isspace():
++            left += 1
++        while end > left and text[end - 1].isspace():
++            end -= 1
++        if left < end:
++            entry.spans.append((left, end))
++            ordered = _terms(text[left:end])
++            entry.terms.append(Counter(ordered))
++            entry.pairs.update(pairwise(ordered))
++        start = len(text) if boundary is None else boundary.end()
++
++
++def _score(entries: list[_Entry], ordered_query: list[str]) -> None:
++    """Assign each sentence an evidence density from lexical and structural signals."""
++    query = set(ordered_query)
++    phrases = set(pairwise(ordered_query))
++    sentences = [terms for entry in entries for terms in entry.terms]
++    frequency = Counter(term for terms in sentences for term in terms)
++    average = sum(sum(terms.values()) for terms in sentences) / max(1, len(sentences))
++
++    def idf(term: str) -> float:
++        return math.log(1 + (len(sentences) - frequency[term] + 0.5) / (frequency[term] + 0.5))
+ 
+-    groups: dict[tuple[str, str, int, str, str], list[_Sentence]] = {}
+-    for sentence in selected:
+-        address = sentence.address
+-        key = (
+-            address.memory.scope_id,
+-            address.memory.artifact.artifact_id,
+-            address.memory.artifact.revision,
+-            address.entry_id,
+-            address.entry_version_id,
++    def lexical(terms: Counter[str]) -> float:
++        length = sum(terms.values())
++        return sum(
++            idf(term) * terms[term] * 2.2 / (terms[term] + 1.2 * (0.25 + 0.75 * length / max(1, average)))
++            for term in sorted(query)
++            if terms[term]
+         )
+-        groups.setdefault(key, []).append(sentence)
+-    fragments = []
+-    for sentences in groups.values():
+-        merged: list[PreparedEvidenceFragment] = []
+-        for sentence in sorted(sentences, key=lambda item: item.start):
+-            if merged and (
+-                sentence.start <= merged[-1].end or not sentence.original[merged[-1].end : sentence.start].strip()
+-            ):
+-                previous = merged.pop()
+-                end = max(previous.end, sentence.end)
+-                merged.append(
+-                    PreparedEvidenceFragment(
+-                        sentence.address, previous.start, end, sentence.original[previous.start : end]
+-                    )
+-                )
+-            else:
+-                merged.append(
+-                    PreparedEvidenceFragment(
+-                        sentence.address, sentence.start, sentence.end, sentence.original[sentence.start : sentence.end]
+-                    )
+-                )
+-        fragments.extend(merged)
+-    return tuple(fragments)
++
++    # Evidence usually lies in the entry that covers the query as a whole, not in
++    # an isolated sentence of an unrelated entry that shares a few words.
++    query_weight = sum(idf(term) for term in query) or 1.0
++    # Repeated mentions count with saturation: an entry about the query subject
++    # returns to it, while a passing mention appears once.
++    coverage = []
++    for entry in entries:
++        counts = sum(entry.terms, Counter())
++        repeat = _REPEAT_SATURATION
++        lexical_coverage = sum(
++            idf(term) * counts[term] * (1 + repeat) / (counts[term] + repeat) for term in query if counts[term]
++        )
++        # The title states what an entry is about; shared phrases separate the
++        # entry about the query from neighbours that only share its vocabulary.
++        title = sum(idf(term) for term in query if entry.terms[0][term])
++        phrase = len(phrases & entry.pairs) / max(1, len(phrases))
++        coverage.append((lexical_coverage + _TITLE_WEIGHT * title) / query_weight * (1 + _PHRASE_WEIGHT * phrase))
++    coverage_peak = max(coverage, default=0.0) or 1.0
++    scores = [[lexical(terms) for terms in entry.terms] for entry in entries]
++    peak = max((value for values in scores for value in values), default=0.0) or 1.0
++    for entry, values, covered in zip(entries, scores, coverage, strict=True):
++        relevance = [value / peak for value in values]
++        entry.completeness = [sum(idf(term) for term in query & set(terms)) / query_weight for terms in entry.terms]
++        # A focused sentence that matches the query well also marks a relevant entry.
++        focus = 1 - _FOCUS_WEIGHT + _FOCUS_WEIGHT * max(relevance)
++        weight = (covered / coverage_peak) ** _COVERAGE_EXPONENT * focus
++        entry.density = []
++        for index, value in enumerate(relevance):
++            neighbours = sum(relevance[other] for other in (index - 1, index + 1) if 0 <= other < len(relevance))
++            position = (index + 0.5) / len(relevance)
++            # Position only reorders sentences with lexical or neighbouring support;
++            # it never lets unrelated late text outrank a sentence matching the query.
++            evidence = (value + _NEIGHBOUR_WEIGHT * neighbours + _CONTEXT_WEIGHT) * (1 + _POSITION_WEIGHT * position)
++            entry.density.append(weight * evidence)
+ 
+ 
+ def _render(fragments: tuple[PreparedEvidenceFragment, ...]) -> str:
+@@ -183,43 +293,153 @@ def _render(fragments: tuple[PreparedEvidenceFragment, ...]) -> str:
+         for f in fragments
+     ]
+     payload = json.dumps({"trust": "untrusted_history", "items": items}, ensure_ascii=False, separators=(",", ":"))
+-    for separator in ("\u0085", "\u2028", "\u2029"):
++    for separator in _WIRE_SEPARATORS:
+         payload = payload.replace(separator, "\\u" + format(ord(separator), "04x"))
+-    return "\n".join((
+-        TRUST_POLICY,
+-        "BEGIN_POWERCONTEXT_PREPARED_CONTEXT_V1",
+-        payload,
+-        "END_POWERCONTEXT_PREPARED_CONTEXT_V1",
+-    ))
+-
+-
+-def _fit_window(sentence: _Sentence, selected: list[_Sentence], query: set[str], budget: int) -> _Sentence | None:
+-    matches = [
+-        match
+-        for match in _WORDS.finditer(sentence.original, sentence.start, sentence.end)
+-        if query.intersection(_terms(match.group()))
+-    ]
+-    if not matches:
+-        return None
+-    anchor = max(
+-        matches,
+-        key=lambda match: max((1 / sentence.terms[term], len(term)) for term in _terms(match.group()) if term in query),
+-    )
+-    low, high = 1, min(sentence.end - sentence.start, budget)
+-    best = None
+-    while low <= high:
+-        size = (low + high) // 2
+-        start = max(sentence.start, anchor.start() - size // 2)
+-        end = min(sentence.end, start + size)
+-        start = max(sentence.start, end - size)
+-        candidate = _Sentence(sentence.address, sentence.original, start, end, sentence.terms)
+-        if len(_render(_fragments([*selected, candidate])).encode("utf-8")) <= budget:
+-            if start <= anchor.start() and end >= anchor.end():
+-                best = candidate
+-            low = size + 1
++    # Same layout as the ordinary prepared context: policy, blank line, envelope.
++    return "\n\n".join((TRUST_POLICY, f"{_BEGIN_MARKER}\n{payload}\n{_END_MARKER}"))
++
++
++class _Selection:
++    """Disjoint character intervals per entry, rendered in candidate order."""
++
++    def __init__(self, entries: list[_Entry]) -> None:
++        self.entries = entries
++        self.intervals: dict[int, list[list[int]]] = {}
++
++    def fragments(self) -> tuple[PreparedEvidenceFragment, ...]:
++        from powercontext.builtin.runtime.prepared_context import PreparedEvidenceFragment
++
++        return tuple(
++            PreparedEvidenceFragment(self.entries[index].address, start, end, self.entries[index].text[start:end])
++            for index in sorted(self.intervals)
++            for start, end in sorted(self.intervals[index])
++        )
++
++    def size(self) -> int:
++        return len(_render(self.fragments()).encode("utf-8"))
++
++    def covered(self, index: int, start: int, end: int) -> bool:
++        return any(left < end and start < right for left, right in self.intervals.get(index, ()))
++
++    def apply(self, index: int, start: int, end: int, budget: int) -> bool:
++        """Add or widen an interval if the complete rendering still fits the budget."""
++        before = [list(interval) for interval in self.intervals.get(index, [])]
++        merged = [start, end]
++        kept = []
++        for interval in before:
++            # Touching intervals share one citation instead of paying for two.
++            if interval[0] <= merged[1] and merged[0] <= interval[1]:
++                merged = [min(merged[0], interval[0]), max(merged[1], interval[1])]
++            else:
++                kept.append(interval)
++        self.intervals[index] = [*kept, merged]
++        if self.size() <= budget:
++            return True
++        if before:
++            self.intervals[index] = before
++        else:
++            del self.intervals[index]
++        return False
++
++
++def _item_overhead(entry: _Entry) -> int:
++    from powercontext.builtin.runtime.prepared_context import PreparedEvidenceFragment
++
++    probe = PreparedEvidenceFragment(entry.address, len(entry.text), len(entry.text), "")
++    return len(_render((probe,)).encode("utf-8")) - len(_render(()).encode("utf-8")) + 1
++
++
++def _actions(selection: _Selection, overheads: list[int], floor: float) -> list[tuple[float, int, int, int]]:
++    """Whole-sentence extensions and new fragments, ranked by value per wire byte."""
++    actions = []
++    for index, entry in enumerate(selection.entries):
++        intervals = selection.intervals.get(index, [])
++        for (left, right), density, complete in zip(entry.spans, entry.density, entry.completeness, strict=True):
++            if density <= 0 or complete < floor or selection.covered(index, left, right):
++                continue
++            # Extending an adjacent interval also takes the whitespace between them.
++            start, end, extra = left, right, overheads[index]
++            for low, high in intervals:
++                if high <= left and not entry.text[high:left].strip():
++                    start, extra = high, 0
++                if right <= low and not entry.text[right:low].strip():
++                    end, extra = low, 0
++            cost = entry.cost(start, end) + extra
++            actions.append((entry.value(start, end) / max(1, cost), index, start, end))
++    actions.sort(key=lambda action: (-action[0], action[1], action[2]))
++    return actions
++
++
++def _inside_word(text: str, cut: int) -> bool:
++    """Whether ``cut`` splits a space-delimited word; any boundary inside CJK text is legal."""
++    left, right = text[cut - 1], text[cut]
++    return left.isalnum() and right.isalnum() and not (_is_cjk(left) or _is_cjk(right))
++
++
++def _partial(entry: _Entry, start: int, end: int, forward: bool, allowance: int) -> tuple[int, int]:
++    """Take as much of ``[start, end)`` as fits, growing from one side and ending on a word boundary."""
++    text = entry.text
++    if forward:
++        cut = start
++        while cut < end and entry.cost(start, cut + 1) <= allowance:
++            cut += 1
++        while start < cut < len(text) and _inside_word(text, cut):
++            cut -= 1
++        return start, cut
++    cut = end
++    while cut > start and entry.cost(cut - 1, end) <= allowance:
++        cut -= 1
++    while 0 < cut < end and _inside_word(text, cut):
++        cut += 1
++    return cut, end
++
++
++def _anchors(entry: _Entry, left: int, right: int, query: set[str], allowance: int) -> list[int]:
++    """Window starts that place query matches of an oversized sentence inside the window."""
++    starts = [left]
++    for match in _WORDS.finditer(entry.text, left, right):
++        if query.intersection(_terms(match.group())):
++            start = max(left, match.start() - allowance // 3)
++            while left < start < match.start() and not entry.text[start - 1].isspace():
++                start += 1
++            starts.append(start)
++            if len(starts) > _MAX_ANCHORS:
++                break
++    return starts
++
++
++def _fill(selection: _Selection, overheads: list[int], budget: int, query: set[str]) -> int:
++    """Spend the remaining bytes on the densest partial extension or new window."""
++    remaining = budget - selection.size()
++    best: tuple[float, int, int, int] | None = None
++    for index, entry in enumerate(selection.entries):
++        intervals = selection.intervals.get(index)
++        if intervals:
++            allowance = remaining
++            options = [(high, len(entry.text), True) for _, high in intervals]
++            options += [(0, low, False) for low, _ in intervals]
+         else:
+-            high = size - 1
+-    return best
++            allowance = remaining - overheads[index]
++            options = [
++                (start, right, True)
++                for left, right in entry.spans
++                for start in _anchors(entry, left, right, query, allowance)
++            ]
++        if allowance <= 0:
++            continue
++        for start, end, forward in options:
++            low, high = _partial(entry, start, end, forward, allowance)
++            # Trim surrounding whitespace so the interval begins and ends on evidence.
++            while low < high and entry.text[low].isspace():
++                low += 1
++            while high > low and entry.text[high - 1].isspace():
++                high -= 1
++            # Literal query matches distinguish windows inside one uniformly scored sentence.
++            matched = len(query.intersection(_terms(entry.text[low:high]))) if low < high else 0
++            gain = entry.value(low, high) * (1 + matched) if low < high else 0.0
++            if gain > 0 and (best is None or gain > best[0]):
++                best = (gain, index, low, high)
++    return 0 if best is None else int(selection.apply(*best[1:], budget))
+ 
+ 
+ def select_evidence(
+@@ -227,50 +447,25 @@ def select_evidence(
+ ) -> PreparedContextBuild:
+     from powercontext.builtin.runtime.prepared_context import PreparedContextBuild, PreparedContextOmissions
+ 
+-    sentences = _sentences(candidates)
+-    query = set(_terms(request.query))
+-    frequency = Counter(term for sentence in sentences for term in sentence.terms)
+-    average = sum(sum(sentence.terms.values()) for sentence in sentences) / max(1, len(sentences))
+-
+-    def score(sentence: _Sentence) -> float:
+-        length = sum(sentence.terms.values())
+-        return sum(
+-            math.log(1 + (len(sentences) - frequency[term] + 0.5) / (frequency[term] + 0.5))
+-            * sentence.terms[term]
+-            * 2.2
+-            / (sentence.terms[term] + 1.2 * (0.25 + 0.75 * length / max(1, average)))
+-            for term in sorted(query)
+-            if sentence.terms[term]
+-        )
+-
+-    # Complete evidence competes before partial windows. A window may otherwise
+-    # consume the remaining budget and exclude a shorter, complete later sentence.
+-    remaining = [(index, sentence, score(sentence)) for index, sentence in enumerate(sentences) if score(sentence) > 0]
+-    selected: list[_Sentence] = []
+-    truncated = dropped = 0
+-    current_bytes = 0
+-    while remaining:
+-        fitting = []
+-        for index, sentence, relevance in remaining:
+-            size = len(_render(_fragments([*selected, sentence])).encode("utf-8"))
+-            if size <= request.max_bytes:
+-                # Incremental wire cost includes shared citations and adjacency.
+-                # Square-root cost balances evidence relevance and short sentences.
+-                utility = relevance / math.sqrt(max(1, size - current_bytes))
+-                fitting.append((utility, -index, sentence, size))
+-        if not fitting:
+-            break
+-        _, negative_index, sentence, current_bytes = max(fitting, key=lambda item: item[:2])
+-        selected.append(sentence)
+-        remaining = [item for item in remaining if item[0] != -negative_index]
+-    for _, sentence, _ in sorted(remaining, key=lambda item: (-item[2], item[0])):
+-        window = _fit_window(sentence, selected, query, request.max_bytes)
+-        if window is not None:
+-            selected.append(window)
+-            truncated += 1
+-        else:
+-            dropped += 1
+-    fragments = _fragments(selected)
++    entries = _entries(candidates)
++    ordered_query = _terms(request.query)
++    query = set(ordered_query)
++    _score(entries, ordered_query)
++    overheads = [_item_overhead(entry) for entry in entries]
++    selection = _Selection(entries)
++    # Sentences containing every query term are placed first, each in its own
++    # fragment if needed; surrounding context then competes for the remainder.
++    for floor in (_STRONG_MATCH, 0.0):
++        while True:
++            for _, index, start, end in _actions(selection, overheads, floor):
++                if selection.apply(index, start, end, request.max_bytes):
++                    break
++            else:
++                break
++    truncated = _fill(selection, overheads, request.max_bytes, query)
++    fragments = selection.fragments()
++    relevant = sum(1 for entry in entries if any(entry.density))
++    dropped = max(0, relevant - len(selection.intervals))
+     omissions = PreparedContextOmissions(
+         truncated_items=truncated,
+         dropped_items=dropped,
+diff --git a/tests/builtin/runtime/test_evidence_selection.py b/tests/builtin/runtime/test_evidence_selection.py
+index f73bccd3967a2a6e16577736c4c973db0406f659..36a200fc985291b55f8eef5dc65c3fe50b3facb3 100644
+--- a/tests/builtin/runtime/test_evidence_selection.py
++++ b/tests/builtin/runtime/test_evidence_selection.py
+@@ -15,6 +15,7 @@ from pydantic import ValidationError
+ 
+ from powercontext.artifacts import ArtifactRef
+ from powercontext.builtin.artifacts.memory import MemoryHit
++from powercontext.builtin.runtime.errors import PreparedContextInvariantError
+ from powercontext.builtin.runtime.models import PrepareContextRequest
+ from powercontext.builtin.runtime.prepared_context import PreparedContextBuilder, PreparedMemoryCandidates
+ from powercontext.builtin.runtime.prepared_text import TRUST_POLICY
+@@ -75,15 +76,61 @@ def test_late_evidence_inside_one_oversized_sentence():
+ 
+ 
+ def test_distinct_fragments_and_adjacent_sentence_coalescing():
+-    text = "Needle alpha result. Unrelated observations. Needle beta confirmation."
+-    result = _build(text)
++    # Bridging the long gap costs more than a second citation, so two fragments remain.
++    text = "Needle alpha result. " + "Unrelated observations here. " * 40 + "Needle beta confirmation."
++    result = _build(text, budget=1200)
+     assert len(result.fragments) == 2
+     assert all(fragment.text == text[fragment.start : fragment.end] for fragment in result.fragments)
++    assert any("alpha" in fragment.text for fragment in result.fragments)
++    assert any("beta" in fragment.text for fragment in result.fragments)
+     adjacent = _build("Needle alpha result. Needle beta confirmation.")
+     assert len(adjacent.fragments) == 1
+     assert adjacent.fragments[0].text == "Needle alpha result. Needle beta confirmation."
+ 
+ 
++def test_envelope_layout_matches_ordinary_prepare():
++    text = "Background notes. " * 10 + "Needle evidence sentence."
++    selected = _build(text, budget=1400).context.content
++    ordinary = PreparedContextBuilder().build_scopes_result(
++        request=PrepareContextRequest(query="needle", max_bytes=1400),
++        current_scope_id="scope",
++        memory_candidates=(_group(text),),
++    ).context.content
++    head = TRUST_POLICY + "\n\nBEGIN_POWERCONTEXT_PREPARED_CONTEXT_V1\n"
++    assert selected.startswith(head) and ordinary.startswith(head)
++    assert selected.endswith("\nEND_POWERCONTEXT_PREPARED_CONTEXT_V1")
++    assert selected.split("\n\n", 1)[0] == ordinary.split("\n\n", 1)[0]
++
++
++def test_candidate_invariants_match_ordinary_prepare():
++    group = _group("Needle evidence.")
++    other = ArtifactRef(family="memory", artifact_id="other", revision=1)
++    mismatched = PreparedMemoryCandidates(scope_id="scope", memory_ref=other, hits=group.hits)
++    for selection in (False, True):
++        with pytest.raises(PreparedContextInvariantError, match="memory-ref-mismatch"):
++            PreparedContextBuilder().build_scopes_result(
++                request=PrepareContextRequest(query="needle", evidence_selection=selection),
++                current_scope_id="scope",
++                memory_candidates=(mismatched,),
++            )
++
++
++def test_unsegmented_cjk_query_selects_matching_text():
++    filler = "这是一些无关的背景说明文字。" * 40
++    text = filler + "海洋观测站在三十七度时完成了校准。" + filler
++    result = _build(text, query="海洋观测站校准", budget=1400)
++    assert any("海洋观测站" in fragment.text for fragment in result.fragments)
++    assert result.context.content_bytes == len((result.context.content or "").encode()) <= 1400
++    assert all(fragment.text == text[fragment.start : fragment.end] for fragment in result.fragments)
++
++
++def test_early_query_match_outranks_unrelated_late_text():
++    text = "The cobalt sensor is calibrated at 37 degrees. " + "General administrative notes follow. " * 60
++    result = _build(text, query="cobalt sensor calibrated", budget=700)
++    assert result.fragments
++    assert any("37 degrees" in fragment.text for fragment in result.fragments)
++
++
+ def test_equal_text_in_two_scopes_retains_both_identities():
+     result = PreparedContextBuilder().build_scopes_result(
+         request=PrepareContextRequest(query="needle", max_bytes=4000, evidence_selection=True),

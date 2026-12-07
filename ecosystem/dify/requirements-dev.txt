@@ -1,0 +1,2 @@
+# Only for DSL checks; backend and real memory checks use Python standard library.
+PyYAML==6.0.3

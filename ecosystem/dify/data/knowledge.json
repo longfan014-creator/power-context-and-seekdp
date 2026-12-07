@@ -1,0 +1,20 @@
+[
+  {
+    "id": "D01",
+    "title": "PowerContext 与跨会话记忆",
+    "text": "PowerContext 保存并复用记忆。前端会话关闭后，应从持久化服务读取玩家约定和进度，不能只依赖浏览器变量。Scope 是数据分区，不代替用户身份认证。",
+    "source": "https://powercontext.oceanbase.io/zh/docs/develop/api-quickstart/"
+  },
+  {
+    "id": "D02",
+    "title": "Dify 编排与真实技术结合",
+    "text": "Dify 负责编排输入、模型、检索、条件和输出。Dify 赛题要求实际使用 seekdb 或 PowerContext 至少一种，不要求两者都用。仅安装服务或在提示词中提到产品名，不构成真实接入。",
+    "source": "https://oceanbase.yuque.com/org-wiki-obtech-vh7w9r/hc3pio/lhfslihtnnb8yqh6"
+  },
+  {
+    "id": "D03",
+    "title": "验证证据与资料边界",
+    "text": "运行说明中的预期结果不等于实际运行证据。验收应附可复现步骤、真实节点或读写日志。没有来源的事实要说明未找到资料，不编造引用。模型测试桩不能当成真实模型输出。",
+    "source": "https://oceanbase.yuque.com/org-wiki-obtech-vh7w9r/hc3pio/lhfslihtnnb8yqh6"
+  }
+]

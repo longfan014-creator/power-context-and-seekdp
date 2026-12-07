@@ -1,0 +1,2457 @@
+diff --git a/src/data_plane/api/data_plane/fts/ob_fts_struct.h b/src/data_plane/api/data_plane/fts/ob_fts_struct.h
+index b2eb9611..329578a8 100644
+--- a/src/data_plane/api/data_plane/fts/ob_fts_struct.h
++++ b/src/data_plane/api/data_plane/fts/ob_fts_struct.h
+@@ -51,7 +51,16 @@ private:
+   ObObjMeta meta_;
+ };
+ 
+-typedef common::hash::ObHashMap<ObFTWord, int64_t> ObFTWordMap;
++// A word map is filled and read by one thread only (a TOKENIZE call, or one row of an index
++// build / DML), so it needs neither the per-bucket latch nor the node allocator's spin lock.
++typedef common::hash::HashMapTypes<ObFTWord, int64_t>::AllocType ObFTWordMapAllocType;
++typedef common::hash::ObHashMap<ObFTWord, int64_t,
++                                common::hash::NoPthreadDefendMode,
++                                common::hash::hash_func<ObFTWord>,
++                                common::hash::equal_to<ObFTWord>,
++                                common::hash::SimpleAllocer<ObFTWordMapAllocType,
++                                    common::hash::NodeNumTraits<ObFTWordMapAllocType>::NODE_NUM,
++                                    common::hash::NoPthreadDefendMode>> ObFTWordMap;
+ 
+ class ObAddWordFlag final
+ {
+diff --git a/src/oblib/lib/charset/ob_charset.cpp b/src/oblib/lib/charset/ob_charset.cpp
+index 934e0952..385d71bf 100644
+--- a/src/oblib/lib/charset/ob_charset.cpp
++++ b/src/oblib/lib/charset/ob_charset.cpp
+@@ -551,8 +551,20 @@ int ObCharset::strcmp(ObCollationType collation_type,
+                       int64_t str2_len)
+ {
+   int result = 0;
+-  if (is_argument_valid(collation_type, str1, str1_len, str2, str2_len)) {
+-    const ObCharsetInfo *cs = get_charset(collation_type);
++  const ObCharsetInfo *cs = NULL;
++  // Hot path: a filled charset_arr_inited slot always holds a supported collation, so it
++  // satisfies both is_argument_valid() and get_charset(); only the string arguments remain.
++  if (OB_LIKELY(collation_type > CS_TYPE_INVALID && collation_type < CS_TYPE_MAX)
++      && OB_NOT_NULL(cs = charset_arr_inited[collation_type])
++      && OB_LIKELY(str1_len >= 0 && str2_len >= 0)
++      && OB_LIKELY(OB_NOT_NULL(str1) || 0 == str1_len)
++      && OB_LIKELY(OB_NOT_NULL(str2) || 0 == str2_len)) {
++  } else if (is_argument_valid(collation_type, str1, str1_len, str2, str2_len)) {
++    cs = get_charset(collation_type);
++  } else {
++    cs = NULL;
++  }
++  if (OB_NOT_NULL(cs)) {
+     const bool t_is_prefix = false;
+     result = cs->coll->strnncoll(cs,
+                               reinterpret_cast<const unsigned char *>(str1),
+@@ -571,8 +583,19 @@ int ObCharset::strcmpsp(ObCollationType collation_type,
+                         bool cmp_endspace)
+ {
+   int result = 0;
+-  if (is_argument_valid(collation_type, str1, str1_len, str2, str2_len)) {
+-    const ObCharsetInfo *cs = get_charset(collation_type);
++  const ObCharsetInfo *cs = NULL;
++  // Same hot path as ObCharset::strcmp above.
++  if (OB_LIKELY(collation_type > CS_TYPE_INVALID && collation_type < CS_TYPE_MAX)
++      && OB_NOT_NULL(cs = charset_arr_inited[collation_type])
++      && OB_LIKELY(str1_len >= 0 && str2_len >= 0)
++      && OB_LIKELY(OB_NOT_NULL(str1) || 0 == str1_len)
++      && OB_LIKELY(OB_NOT_NULL(str2) || 0 == str2_len)) {
++  } else if (is_argument_valid(collation_type, str1, str1_len, str2, str2_len)) {
++    cs = get_charset(collation_type);
++  } else {
++    cs = NULL;
++  }
++  if (OB_NOT_NULL(cs)) {
+     result = cs->coll->strnncollsp(cs,
+                                 reinterpret_cast<const unsigned char *>(str1),
+                                 str1_len,
+diff --git a/src/oblib/lib/charset/ob_ctype_utf8.cc b/src/oblib/lib/charset/ob_ctype_utf8.cc
+index 2cec28c4..85c5ba56 100644
+--- a/src/oblib/lib/charset/ob_ctype_utf8.cc
++++ b/src/oblib/lib/charset/ob_ctype_utf8.cc
+@@ -302,6 +302,48 @@ static inline void ob_tosort_unicode(ObUnicaseInfo *uni_plane, ob_wc_t *wc, unsi
+   }
+ }
+ 
++/*
++ * Fast path shared by the utf8mb4 compare loops below.
++ * While both strings are at ASCII bytes, every byte is a whole character that
++ * decodes to itself, so compare sort weights straight from page 0 instead of
++ * decoding. Stops at the first ASCII pair whose weights differ (returns the
++ * result) or at the first non-ASCII byte on either side. That byte starts a
++ * character in both strings, so the per-character loop resumes from there
++ * exactly as if it had walked the prefix itself.
++ */
++static inline int ob_skip_ascii_prefix_utf8mb4(const ObCharsetInfo *cs,
++                                               const unsigned char **src, const unsigned char *se,
++                                               const unsigned char **dst, const unsigned char *te)
++{
++  int res = 0;
++  const ObUnicaseInfo *uni_plane = cs->caseinfo;
++  if (uni_plane->maxchar >= 0x7F) {
++    const ObUnicaseInfoChar *page = uni_plane->page[0];
++    const bool lower_sort = (cs->state & OB_CS_LOWER_SORT) != 0;
++    const unsigned char *s = *src;
++    const unsigned char *t = *dst;
++    while (s < se && t < te && *s < 0x80 && *t < 0x80) {
++      if (*s != *t) {
++        ob_wc_t s_wc = *s;
++        ob_wc_t t_wc = *t;
++        if (OB_NOT_NULL(page)) {
++          s_wc = lower_sort ? page[s_wc].tolower : page[s_wc].sort;
++          t_wc = lower_sort ? page[t_wc].tolower : page[t_wc].sort;
++        }
++        if (s_wc != t_wc) {
++          res = s_wc > t_wc ? 1 : -1;
++          break;
++        }
++      }
++      ++s;
++      ++t;
++    }
++    *src = s;
++    *dst = t;
++  }
++  return res;
++}
++
+ static int ob_strnncoll_utf8mb4(const ObCharsetInfo *cs,
+                      const unsigned char *src, size_t srclen,
+                      const unsigned char *dst, size_t dstlen,
+@@ -311,6 +353,14 @@ static int ob_strnncoll_utf8mb4(const ObCharsetInfo *cs,
+   const unsigned char *se = src + srclen;
+   const unsigned char *te = dst + dstlen;
+   ObUnicaseInfo *uni_plane = cs->caseinfo;
++  // Byte-identical strings always collate equal (the loop below, and bincmp, both yield 0).
++  if (srclen == dstlen && (0 == srclen || 0 == memcmp(src, dst, srclen))) {
++    return 0;
++  }
++  int ascii_res = ob_skip_ascii_prefix_utf8mb4(cs, &src, se, &dst, te);
++  if (0 != ascii_res) {
++    return ascii_res;
++  }
+   while ( src < se && dst < te ) {
+     int s_res = ob_mb_wc_utf8mb4(cs, &src_wc, src, se);
+     int t_res = ob_mb_wc_utf8mb4(cs, &dst_wc, dst, te);
+@@ -381,6 +431,14 @@ static int ob_strnncollsp_utf8mb4(const ObCharsetInfo *cs,
+   ob_wc_t src_wc = 0, dst_wc = 0;
+   const unsigned char *se= src + srclen, *te= dst + dstlen;
+   ObUnicaseInfo *uni_plane= cs->caseinfo;
++  // Byte-identical strings always collate equal (the loop below, and bincmp, both yield 0).
++  if (srclen == dstlen && (0 == srclen || 0 == memcmp(src, dst, srclen))) {
++    return 0;
++  }
++  int ascii_res = ob_skip_ascii_prefix_utf8mb4(cs, &src, se, &dst, te);
++  if (0 != ascii_res) {
++    return ascii_res;
++  }
+   while ( src < se && dst < te ) {
+     int s_res= ob_mb_wc_utf8mb4(cs, &src_wc, src, se);
+     int t_res= ob_mb_wc_utf8mb4(cs, &dst_wc, dst, te);
+diff --git a/src/observer/composition/retrieval/ob_das_legacy_tr_merge_iter.cpp b/src/observer/composition/retrieval/ob_das_legacy_tr_merge_iter.cpp
+index 56516ce8..79025b2e 100644
+--- a/src/observer/composition/retrieval/ob_das_legacy_tr_merge_iter.cpp
++++ b/src/observer/composition/retrieval/ob_das_legacy_tr_merge_iter.cpp
+@@ -1111,7 +1111,7 @@ int ObDASLegacyTRMergeIter::build_query_tokens(const ObDASIRScanCtDef *ir_ctdef,
+     int64_t doc_length = 0;
+     storage::ObFTParseHelper tokenize_helper;
+     common::ObSEArray<ObFTWord, 16> tokens;
+-    hash::ObHashMap<ObFTWord, int64_t> token_map;
++    ObFTWordMap token_map;
+     const int64_t ft_word_bkt_cnt = MAX(search_text_string.length() / 10, 2);
+     if (OB_FAIL(tokenize_helper.init(&alloc, parser_name, parser_properties))) {
+     } else if (OB_FAIL(token_map.create(ft_word_bkt_cnt, common::ObMemAttr("FTWordMap")))) {
+@@ -1122,7 +1122,7 @@ int ObDASLegacyTRMergeIter::build_query_tokens(const ObDASIRScanCtDef *ir_ctdef,
+                            doc_length,
+                            token_map))) {
+     } else {
+-      for (hash::ObHashMap<ObFTWord, int64_t>::const_iterator iter = token_map.begin();
++      for (ObFTWordMap::const_iterator iter = token_map.begin();
+           OB_SUCC(ret) && iter != token_map.end();
+           ++iter) {
+         const ObFTWord &token = iter->first;
+diff --git a/src/share/datum/ob_datum_cmp_func_def.h b/src/share/datum/ob_datum_cmp_func_def.h
+index 63de689e..c5dd7ca3 100644
+--- a/src/share/datum/ob_datum_cmp_func_def.h
++++ b/src/share/datum/ob_datum_cmp_func_def.h
+@@ -391,6 +391,31 @@ struct ObDatumStrCmp : public ObDefined<SupportedCollection<CS_TYPE>::defined_>
+   }
+ };
+ 
++// The binary collation orders by raw bytes and ignores end space (ob_strnncollsp_binary is
++// memcmp on the common length, then the shorter string first), so compare inline instead of
++// dispatching through ObCharset. Used e.g. for doc id keys in FTS index build and DaaT merge.
++template <bool WITH_END_SPACE>
++struct ObDatumStrCmp<CS_TYPE_BINARY, WITH_END_SPACE>
++    : public ObDefined<SupportedCollection<CS_TYPE_BINARY>::defined_>
++{
++  inline static int cmp(const ObDatum &l, const ObDatum &r, int &cmp_ret)
++  {
++    int ret = OB_SUCCESS;
++    if (OB_UNLIKELY((nullptr == l.ptr_ && 0 != l.len_) || (nullptr == r.ptr_ && 0 != r.len_))) {
++      ret = ObDatumStrCmpImpl::cmp(l, r, cmp_ret, CS_TYPE_BINARY, WITH_END_SPACE);
++    } else {
++      const uint32_t min_len = l.len_ < r.len_ ? l.len_ : r.len_;
++      const int res = 0 == min_len ? 0 : MEMCMP(l.ptr_, r.ptr_, min_len);
++      if (0 != res) {
++        cmp_ret = res > 0 ? 1 : -1;
++      } else {
++        cmp_ret = l.len_ > r.len_ ? 1 : (l.len_ < r.len_ ? -1 : 0);
++      }
++    }
++    return ret;
++  }
++};
++
+ struct ObDatumTextCmpImpl
+ {
+   static OB_INLINE int cmp(const ObDatum &l, const ObDatum &r, int &cmp_ret,
+diff --git a/src/share/ob_ddl_task_executor.cpp b/src/share/ob_ddl_task_executor.cpp
+index 604ea5c7..4162e3d8 100644
+--- a/src/share/ob_ddl_task_executor.cpp
++++ b/src/share/ob_ddl_task_executor.cpp
+@@ -350,7 +350,10 @@ int ObDDLLocalBuilder::push_task(ObAsyncTask &task)
+ 
+ int64_t ObDDLLocalBuilder::get_thread_cnt_() const
+ {
+-  return lib::is_mini_mode() ? 1 : 16;
++  // A full-text index submits up to three sibling aux-table builds at once (doc_rowkey, word-doc
++  // index, doc-word index). With a single builder thread they ran one after another; three threads
++  // let them proceed concurrently even in mini mode. Each build keeps its own DOP and output.
++  return lib::is_mini_mode() ? 3 : 16;
+ }
+ 
+ }  // end namespace share
+diff --git a/src/sql/das/iter/ob_das_text_retrieval_merge_iter.cpp b/src/sql/das/iter/ob_das_text_retrieval_merge_iter.cpp
+index 34682ebb..f741b2e4 100644
+--- a/src/sql/das/iter/ob_das_text_retrieval_merge_iter.cpp
++++ b/src/sql/das/iter/ob_das_text_retrieval_merge_iter.cpp
+@@ -238,7 +238,7 @@ int ObDASTextRetrievalMergeIter::build_query_tokens(const ObDASIRScanCtDef *ir_c
+     int64_t doc_length = 0;
+     storage::ObFTParseHelper tokenize_helper;
+     common::ObSEArray<ObFTWord, 16> tokens;
+-    hash::ObHashMap<ObFTWord, int64_t> token_map;
++    ObFTWordMap token_map;
+     const int64_t ft_word_bkt_cnt = MAX(search_text_string.length() / 10, 2);
+     if (OB_FAIL(tokenize_helper.init(&alloc, parser_name, parser_properties))) {
+     } else if (OB_FAIL(token_map.create(ft_word_bkt_cnt, common::ObMemAttr("FTWordMap")))) {
+@@ -249,7 +249,7 @@ int ObDASTextRetrievalMergeIter::build_query_tokens(const ObDASIRScanCtDef *ir_c
+                            doc_length,
+                            token_map))) {
+     } else {
+-      for (hash::ObHashMap<ObFTWord, int64_t>::const_iterator iter = token_map.begin();
++      for (ObFTWordMap::const_iterator iter = token_map.begin();
+           OB_SUCC(ret) && iter != token_map.end();
+           ++iter) {
+         const ObFTWord &token = iter->first;
+diff --git a/src/sql/engine/cmd/ob_ddl_executor_util.cpp b/src/sql/engine/cmd/ob_ddl_executor_util.cpp
+index 54887609..4809acbc 100644
+--- a/src/sql/engine/cmd/ob_ddl_executor_util.cpp
++++ b/src/sql/engine/cmd/ob_ddl_executor_util.cpp
+@@ -50,6 +50,18 @@ int ObDDLExecutorUtil::handle_session_exception(ObSQLSessionInfo &session)
+   return ret;
+ }
+ 
++// Polling interval while the session waits for its DDL task: each poll reads the DDL result
++// table, and the task finishes at an arbitrary moment, so a fixed 100ms interval adds about 50ms
++// to every DDL. Start at 10ms and grow with the time already waited (1% of it), capped at the
++// original 100ms, so long DDLs poll no more often than before.
++static int64_t wait_ddl_poll_interval(const int64_t wait_start_ts)
++{
++  static constexpr int64_t MIN_INTERVAL_US = 10 * 1000L;
++  static constexpr int64_t MAX_INTERVAL_US = 100 * 1000L;
++  const int64_t waited_us = MAX(0, ObTimeUtility::current_time() - wait_start_ts);
++  return MIN(MAX_INTERVAL_US, MIN_INTERVAL_US + waited_us / 100);
++}
++
+ int ObDDLExecutorUtil::wait_ddl_finish(const int64_t task_id,
+     const bool ddl_need_retry_at_executor,
+     ObSQLSessionInfo *session,
+@@ -58,7 +70,7 @@ int ObDDLExecutorUtil::wait_ddl_finish(const int64_t task_id,
+     const bool is_support_cancel)
+ {
+   int ret = OB_SUCCESS;
+-  const int64_t retry_interval = 100 * 1000;
++  const int64_t wait_start_ts = ObTimeUtility::current_time();
+   ObAddr unused_addr;
+   bool is_table_exist = false;
+   int64_t unused_user_msg_len = 0;
+@@ -116,7 +128,7 @@ int ObDDLExecutorUtil::wait_ddl_finish(const int64_t task_id,
+           ret = OB_TIMEOUT;
+           FORWARD_USER_ERROR(ret, "DDL execution status is undecided, please check later if it finishes successfully or not.");
+         } else {
+-          ob_usleep(retry_interval);
++          ob_usleep(wait_ddl_poll_interval(wait_start_ts));
+         }
+       }
+     }
+diff --git a/src/sql/engine/expr/ob_expr_bm25.cpp b/src/sql/engine/expr/ob_expr_bm25.cpp
+index 44e7ed95..3921a7cb 100644
+--- a/src/sql/engine/expr/ob_expr_bm25.cpp
++++ b/src/sql/engine/expr/ob_expr_bm25.cpp
+@@ -126,19 +126,28 @@ int ObExprBM25::eval_batch_bm25_relevance_expr(const ObExpr &expr, ObEvalCtx &ct
+     const double avg_doc_token_cnt = avg_doc_token_cnt_datum.at(0)->get_double();
+     ObDatum *res_datum = expr.locate_batch_datums(ctx);
+     ObBitVector &eval_flags = expr.get_evaluated_flags(ctx);
++    // Common case: no row is skipped or already evaluated. Then every row is computed and every
++    // evaluated flag in [0, size) set, which is done once after the loop instead of testing and
++    // setting the bit vectors row by row.
++    const bool all_rows = skip.is_all_false(size) && eval_flags.is_all_false(size);
+     for (int64_t i = 0; OB_SUCC(ret) && i < size; ++i) {
+       if (OB_UNLIKELY(doc_length_datum.at(i)->is_null() || related_token_cnt_datum.at(i)->is_null())) {
+         ret = OB_ERR_UNEXPECTED;
+-      } else if (!skip.contain(i) && !eval_flags.at(i)) {
++      } else if (all_rows || (!skip.contain(i) && !eval_flags.at(i))) {
+         const int64_t related_token_cnt = related_token_cnt_datum.at(i)->get_uint();
+         const uint64_t doc_token_cnt = doc_length_datum.at(i)->get_uint();
+         const double norm_len = doc_token_cnt / avg_doc_token_cnt;
+         const double doc_weight = doc_token_weight(related_token_cnt, norm_len);
+         const double relevance = token_weight * doc_weight;
+         res_datum[i].set_double(relevance);
+-        eval_flags.set(i);
++        if (!all_rows) {
++          eval_flags.set(i);
++        }
+       }
+     }
++    if (OB_SUCC(ret) && all_rows && size > 0) {
++      eval_flags.set_all(size);
++    }
+   }
+   return ret;
+ }
+diff --git a/src/sql/engine/expr/ob_expr_tokenize.cpp b/src/sql/engine/expr/ob_expr_tokenize.cpp
+index ad950099..f683a0df 100644
+--- a/src/sql/engine/expr/ob_expr_tokenize.cpp
++++ b/src/sql/engine/expr/ob_expr_tokenize.cpp
+@@ -50,6 +50,149 @@ ObExprTokenize::ObExprTokenize(common::ObIAllocator &alloc)
+ 
+ ObExprTokenize::~ObExprTokenize() {}
+ 
++namespace
++{
++// TOKENIZE is a pure function of (text, text collation, inner parser name, normalized parser
++// properties, output mode): the built-in parsers read only the input and dictionaries / stopword
++// lists compiled into the binary (ObIKFTParser::should_read_newest_table() is always false), and
++// the properties are already normalized by reform_parser_properties(). Each thread therefore
++// keeps the serialized JSON of its last few successful calls and returns a byte-identical copy
++// for a repeated input. parse_param() (argument checks, dictionary loading) still runs on every
++// call, and failures are never cached, so error reporting is unchanged.
++struct ObTokenizeResultCache
++{
++  static constexpr int64_t SLOT_CNT = 4;
++  static constexpr int64_t MAX_KEY_LEN = 16L * 1024;
++  static constexpr int64_t MAX_RESULT_LEN = 64L * 1024;
++
++  struct Slot
++  {
++    char *buf_;
++    int64_t cap_;
++    bool valid_;
++    int32_t mode_;
++    ObCollationType coll_;
++    int64_t text_len_;
++    int64_t name_len_;
++    int64_t props_len_;
++    int64_t res_len_;
++  };
++
++  struct Key
++  {
++    ObString text_;
++    ObString name_;
++    ObString props_;
++    ObCollationType coll_;
++    int32_t mode_;
++  };
++
++  Slot slots_[SLOT_CNT];
++  int64_t next_;
++
++  ObTokenizeResultCache() : next_(0) { MEMSET(slots_, 0, sizeof(slots_)); }
++  ~ObTokenizeResultCache()
++  {
++    for (int64_t i = 0; i < SLOT_CNT; ++i) {
++      if (nullptr != slots_[i].buf_) {
++        ob_free(slots_[i].buf_);
++        slots_[i].buf_ = nullptr;
++      }
++    }
++  }
++
++  static bool key_cacheable(const Key &key)
++  {
++    return key.text_.length() + key.name_.length() + key.props_.length() <= MAX_KEY_LEN;
++  }
++
++  static bool match(const Slot &s, const Key &key)
++  {
++    const ObString &text = key.text_;
++    const ObString &name = key.name_;
++    const ObString &props = key.props_;
++    bool hit = s.valid_
++        && s.text_len_ == text.length()
++        && s.name_len_ == name.length()
++        && s.props_len_ == props.length()
++        && s.mode_ == key.mode_
++        && s.coll_ == key.coll_;
++    const char *p = s.buf_;
++    if (hit && s.text_len_ > 0) {
++      hit = (0 == MEMCMP(p, text.ptr(), s.text_len_));
++    }
++    p += s.text_len_;
++    if (hit && s.name_len_ > 0) {
++      hit = (0 == MEMCMP(p, name.ptr(), s.name_len_));
++    }
++    p += s.name_len_;
++    if (hit && s.props_len_ > 0) {
++      hit = (0 == MEMCMP(p, props.ptr(), s.props_len_));
++    }
++    return hit;
++  }
++
++  bool get(const Key &key, ObString &res) const
++  {
++    bool hit = false;
++    if (key_cacheable(key)) {
++      for (int64_t i = 0; !hit && i < SLOT_CNT; ++i) {
++        const Slot &s = slots_[i];
++        if (match(s, key)) {
++          res.assign_ptr(s.buf_ + s.text_len_ + s.name_len_ + s.props_len_,
++                         static_cast<ObString::obstr_size_t>(s.res_len_));
++          hit = true;
++        }
++      }
++    }
++    return hit;
++  }
++
++  void put(const Key &key, const ObString &res)
++  {
++    if (key_cacheable(key) && res.length() <= MAX_RESULT_LEN) {
++      Slot &s = slots_[next_];
++      next_ = (next_ + 1) % SLOT_CNT;
++      s.valid_ = false;
++      const int64_t need = key.text_.length() + key.name_.length() + key.props_.length()
++                           + res.length();
++      if (need > s.cap_) {
++        if (nullptr != s.buf_) {
++          ob_free(s.buf_);
++          s.buf_ = nullptr;
++          s.cap_ = 0;
++        }
++        const int64_t cap = MAX(need, 1024L);
++        ObMemAttr attr;
++        attr.label_ = "TokenizeResCa";
++        if (nullptr != (s.buf_ = static_cast<char *>(ob_malloc(cap, attr)))) {
++          s.cap_ = cap;
++        }
++      }
++      if (nullptr != s.buf_ && need <= s.cap_) {
++        char *p = s.buf_;
++        s.text_len_ = key.text_.length();
++        s.name_len_ = key.name_.length();
++        s.props_len_ = key.props_.length();
++        s.res_len_ = res.length();
++        if (s.text_len_ > 0) { MEMCPY(p, key.text_.ptr(), s.text_len_); }
++        p += s.text_len_;
++        if (s.name_len_ > 0) { MEMCPY(p, key.name_.ptr(), s.name_len_); }
++        p += s.name_len_;
++        if (s.props_len_ > 0) { MEMCPY(p, key.props_.ptr(), s.props_len_); }
++        p += s.props_len_;
++        if (s.res_len_ > 0) { MEMCPY(p, res.ptr(), s.res_len_); }
++        s.mode_ = key.mode_;
++        s.coll_ = key.coll_;
++        s.valid_ = true;
++      }
++    }
++  }
++};
++
++thread_local ObTokenizeResultCache tokenize_result_cache;
++} // namespace
++
+ int ObExprTokenize::eval_tokenize(const ObExpr &expr, ObEvalCtx &ctx, ObDatum &expr_datum)
+ {
+   int ret = OB_SUCCESS;
+@@ -59,12 +202,34 @@ int ObExprTokenize::eval_tokenize(const ObExpr &expr, ObEvalCtx &ctx, ObDatum &e
+ 
+   ObIJsonBase *json_result = nullptr;
+   TokenizeParam param;
++  ObString cached_res;
++  ObTokenizeResultCache::Key cache_key;
+ 
+   // check param num, which is checked in ObExprOperator::calc_result_typeN.
+   if (OB_UNLIKELY(expr.arg_cnt_ < 1 || expr.arg_cnt_ > 3)) {
+     ret = OB_INVALID_ARGUMENT;
+   } else if (OB_FAIL(parse_param(expr, ctx, temp_allocator, param))) {
++  } else {
++    cache_key.text_ = param.fulltext_;
++    cache_key.name_ = param.parser_name_;
++    cache_key.props_ = param.properties_;
++    cache_key.coll_ = param.meta_.get_collation_type();
++    cache_key.mode_ = static_cast<int32_t>(param.output_mode_);
++  }
++
++  if (OB_FAIL(ret)) {
++  } else if (tokenize_result_cache.get(cache_key, cached_res)) {
++    if (OB_FAIL(ObJsonExprHelper::pack_json_str_res(expr, ctx, expr_datum, cached_res))) {
++    }
+   } else if (OB_FAIL(tokenize_fulltext(param, param.output_mode_, temp_allocator, json_result))) {
++  } else if (OB_NOT_NULL(json_result) && !json_result->is_bin()) {
++    // Same steps as ObJsonExprHelper::pack_json_res() for a tree document.
++    ObString raw;
++    if (OB_FAIL(share::ObJsonWrapper::get_raw_binary(json_result, raw, &temp_allocator))) {
++    } else if (OB_FAIL(ObJsonExprHelper::pack_json_str_res(expr, ctx, expr_datum, raw))) {
++    } else {
++      tokenize_result_cache.put(cache_key, raw);
++    }
+   } else if (OB_FAIL(ObJsonExprHelper::pack_json_res(expr,
+                                                      ctx,
+                                                      temp_allocator,
+@@ -218,19 +383,51 @@ int ObExprTokenize::parse_param(const ObExpr &expr,
+   return ret;
+ }
+ 
++namespace
++{
++// ObFTParser::init() + serialize_to_str() turn the user-given parser name (e.g. "ik") into the
++// inner name (e.g. "ik.1"). Both depend only on the input bytes, yet cost a tolower/compare pass
++// per built-in parser and a printf on every TOKENIZE call. Each thread keeps its last successful
++// input and result; failures are never cached, so error reporting is unchanged.
++struct ObTokenizeParserNameCache
++{
++  int64_t in_len_ = -1;
++  int64_t out_len_ = 0;
++  char in_[storage::OB_FT_PARSER_NAME_LENGTH];
++  char out_[storage::OB_FT_PARSER_NAME_LENGTH];
++};
++
++thread_local ObTokenizeParserNameCache tokenize_parser_name_cache;
++} // namespace
++
+ int ObExprTokenize::construct_ft_parser_inner_name(const ObString &input_str, TokenizeParam &param)
+ {
+   int ret = OB_SUCCESS;
+   storage::ObFTParser parser;
++  ObTokenizeParserNameCache &cache = tokenize_parser_name_cache;
+ 
+   char *parser_name_buf = nullptr;
+   if (OB_ISNULL(parser_name_buf
+                 = static_cast<char *>(param.allocator_.alloc(storage::OB_FT_PARSER_NAME_LENGTH)))) {
+     ret = OB_ALLOCATE_MEMORY_FAILED;
++  } else if (input_str.length() == cache.in_len_
++             && 0 == MEMCMP(cache.in_, input_str.ptr(), cache.in_len_)) {
++    MEMCPY(parser_name_buf, cache.out_, cache.out_len_ + 1);
++    param.parser_name_ = ObString::make_string(parser_name_buf);
+   } else if (OB_FAIL(parser.init(input_str))) {
+   } else if (OB_FAIL(parser.serialize_to_str(parser_name_buf, storage::OB_FT_PARSER_NAME_LENGTH))) {
+   } else {
+     param.parser_name_ = ObString::make_string(parser_name_buf);
++    // init() only accepts non-empty names shorter than OB_FT_PARSER_NAME_LENGTH, and the
++    // serialized name is NUL-terminated inside the buffer; the checks just keep the copies safe.
++    const int64_t out_len = param.parser_name_.length();
++    if (input_str.length() > 0 && input_str.length() < storage::OB_FT_PARSER_NAME_LENGTH
++        && out_len < storage::OB_FT_PARSER_NAME_LENGTH) {
++      MEMCPY(cache.in_, input_str.ptr(), input_str.length());
++      MEMCPY(cache.out_, parser_name_buf, out_len + 1);
++      cache.out_len_ = out_len;
++      cache.in_len_ = input_str.length();
++    }
+   }
+   return ret;
+ }
+@@ -372,18 +569,71 @@ int ObExprTokenize::parse_parser_properties(const ObExpr &expr,
+   return ret;
+ }
+ 
++namespace
++{
++// reform_parser_properties() depends only on (parser name, raw properties), yet costs a JSON
++// parse, rebuild and print on every TOKENIZE call. Each thread keeps its last successful result;
++// failures are never cached, so error reporting is unchanged.
++struct ObTokenizePropsCache
++{
++  static constexpr int64_t MAX_LEN = 512;
++  bool valid_;
++  int64_t name_len_;
++  int64_t raw_len_;
++  int64_t out_len_;
++  char name_[MAX_LEN];
++  char raw_[MAX_LEN];
++  char out_[MAX_LEN];
++
++  bool get(const ObString &name, const ObString &raw, ObString &out) const
++  {
++    const bool hit = valid_ && name.length() == name_len_ && raw.length() == raw_len_
++        && (0 == name_len_ || 0 == MEMCMP(name.ptr(), name_, name_len_))
++        && (0 == raw_len_ || 0 == MEMCMP(raw.ptr(), raw_, raw_len_));
++    if (hit) {
++      out.assign_ptr(out_, static_cast<ObString::obstr_size_t>(out_len_));
++    }
++    return hit;
++  }
++
++  void put(const ObString &name, const ObString &raw, const ObString &out)
++  {
++    valid_ = false;
++    if (name.length() <= MAX_LEN && raw.length() <= MAX_LEN && out.length() <= MAX_LEN) {
++      name_len_ = name.length();
++      raw_len_ = raw.length();
++      out_len_ = out.length();
++      if (name_len_ > 0) { MEMCPY(name_, name.ptr(), name_len_); }
++      if (raw_len_ > 0) { MEMCPY(raw_, raw.ptr(), raw_len_); }
++      if (out_len_ > 0) { MEMCPY(out_, out.ptr(), out_len_); }
++      valid_ = true;
++    }
++  }
++};
++
++thread_local ObTokenizePropsCache tokenize_props_cache;
++} // namespace
++
+ int ObExprTokenize::TokenizeParam::reform_parser_properties(const ObString &properties)
+ {
+   int ret = OB_SUCCESS;
+   storage::ObFTParserJsonProps parser_properties;
++  // properties may alias properties_, which is replaced below; the old buffer stays valid.
++  const ObString raw_properties = properties;
++  ObString cached;
+ 
+-  if (OB_FAIL(parser_properties.init())) {
+-  } else if (OB_FAIL(parser_properties.parse_from_valid_str(properties))) {
++  if (tokenize_props_cache.get(parser_name_, raw_properties, cached)) {
++    if (OB_FAIL(ob_write_string(allocator_, cached, properties_))) {
++    }
++  } else if (OB_FAIL(parser_properties.init())) {
++  } else if (OB_FAIL(parser_properties.parse_from_valid_str(raw_properties))) {
+     LOG_USER_ERROR(OB_INVALID_ARGUMENT, "parser properties invalid.");
+   } else if (OB_FAIL(parser_properties.rebuild_props_for_ddl(parser_name_,
+                                                              ObCollationType::CS_TYPE_UTF8MB4_BIN,
+                                                              true))) {
+   } else if (OB_FAIL(parser_properties.to_format_json(allocator_, properties_))) {
++  } else {
++    tokenize_props_cache.put(parser_name_, raw_properties, properties_);
+   }
+ 
+   return ret;
+diff --git a/src/sql/engine/sort/ob_sort_op_impl.cpp b/src/sql/engine/sort/ob_sort_op_impl.cpp
+index bc306b50..0169d473 100644
+--- a/src/sql/engine/sort/ob_sort_op_impl.cpp
++++ b/src/sql/engine/sort/ob_sort_op_impl.cpp
+@@ -413,6 +413,26 @@ bool ObSortOpImpl::Compare::operator()(
+     int cmp = 0;
+     cmp = MEMCMP(l_cell.ptr_, r_cell.ptr_, min(l_cell.len_, r_cell.len_));
+     less = cmp != 0 ? (cmp < 0) : (l_cell.len_ - r_cell.len_) < 0;
++  } else if (OB_LIKELY(cmp_start_ >= 0
++                       && cmp_end_ <= sort_collations_->count()
++                       && cmp_end_ <= sort_cmp_funs_->count())) {
++    // Hot path of every in-memory sort: the compare range is checked once above, so read both
++    // arrays directly instead of calling the asserting at() for each column.
++    const ObDatum *lcells = l->cells();
++    const ObDatum *rcells = r->cells();
++    const ObSortFieldCollation *collations = sort_collations_->get_data();
++    const ObSortCmpFunc *cmp_funcs = sort_cmp_funs_->get_data();
++    int cmp = 0;
++    for (int64_t i = cmp_start_; 0 == cmp && i < cmp_end_ && OB_SUCC(ret); i++) {
++      const ObSortFieldCollation& sort_collation = collations[i];
++      const int64_t idx = sort_collation.field_idx_;
++      if (OB_FAIL(cmp_funcs[i].cmp_func_(lcells[idx], rcells[idx], cmp, access_ctx_))) {
++      } else if (cmp < 0) {
++        less = sort_collation.is_ascending_;
++      } else if (cmp > 0) {
++        less = !sort_collation.is_ascending_;
++      }
++    }
+   } else {
+     const ObDatum *lcells = l->cells();
+     const ObDatum *rcells = r->cells();
+diff --git a/src/sql/optimizer/ob_join_order.cpp b/src/sql/optimizer/ob_join_order.cpp
+index 4b87652a..dd148459 100644
+--- a/src/sql/optimizer/ob_join_order.cpp
++++ b/src/sql/optimizer/ob_join_order.cpp
+@@ -16711,7 +16711,7 @@ int ObJoinOrder::get_query_tokens(ObMatchFunRawExpr *match_expr,
+     const ObObjMeta &key_meta = match_expr->get_search_key()->get_result_meta();
+     storage::ObFTParseHelper tokenize_helper;
+     common::ObSEArray<ObFTWord, 16> tokens;
+-    hash::ObHashMap<ObFTWord, int64_t> token_map;
++    ObFTWordMap token_map;
+     int64_t doc_length = 0;
+     const int64_t ft_word_bkt_cnt = MAX(search_text_string.length() / 10, 2);
+     if (search_text_string.length() == 0) {
+@@ -16725,7 +16725,7 @@ int ObJoinOrder::get_query_tokens(ObMatchFunRawExpr *match_expr,
+                            doc_length,
+                            token_map))) {
+     } else {
+-      for (hash::ObHashMap<ObFTWord, int64_t>::const_iterator iter = token_map.begin();
++      for (ObFTWordMap::const_iterator iter = token_map.begin();
+           OB_SUCC(ret) && iter != token_map.end();
+           ++iter) {
+         const ObFTWord &token = iter->first;
+diff --git a/src/storage/blocksstable/encoding/ob_string_diff_decoder.cpp b/src/storage/blocksstable/encoding/ob_string_diff_decoder.cpp
+index 6641aa68..0b29ef24 100644
+--- a/src/storage/blocksstable/encoding/ob_string_diff_decoder.cpp
++++ b/src/storage/blocksstable/encoding/ob_string_diff_decoder.cpp
+@@ -27,6 +27,26 @@ namespace blocksstable
+ using namespace common;
+ const ObColumnHeader::Type ObStringDiffDecoder::type_;
+ 
++namespace
++{
++// Same copy as ObStringDiffHeader::LeftToRight. batch_decode() copies only a few diff bytes per
++// row (e.g. the changing tail of a doc id), where a byte loop is cheaper than a memcpy call.
++struct ObShortLeftToRight
++{
++  template <typename L, typename R>
++  OB_INLINE void operator()(L l, R r, int64_t n)
++  {
++    if (n <= 8) {
++      for (int64_t k = 0; k < n; ++k) {
++        r[k] = l[k];
++      }
++    } else {
++      MEMCPY(r, l, n);
++    }
++  }
++};
++} // namespace
++
+ ObStringDiffDecoder::ObStringDiffDecoder() : header_(NULL)
+ {
+ }
+@@ -165,10 +185,25 @@ int ObStringDiffDecoder::batch_decode(
+     if (OB_FAIL(ret)) {
+     } else if (OB_ISNULL(buf = static_cast<char *>(ctx.allocator_->alloc(buf_size * row_cap)))) {
+       ret = OB_ALLOCATE_MEMORY_FAILED;
+-    } else {
+-      for (int64_t i = 0; i < row_cap; ++i) {
+-        header_->copy_string(ObStringDiffHeader::LeftToRight(), std::logical_not<uint8_t>(),
+-            header_->common_data(), buf + i * buf_size);
++    } else if (row_cap > 0) {
++      // Lay out the common (non-diff) bytes once in the first row, then replicate that row.
++      // Every diff position is overwritten below for each non-null row, exactly as when the
++      // common segments were copied row by row.
++      static constexpr int64_t SHORT_STRING_SIZE = 16;
++      MEMSET(buf, 0, string_size <= SHORT_STRING_SIZE ? SHORT_STRING_SIZE : string_size);
++      header_->copy_string(ObStringDiffHeader::LeftToRight(), std::logical_not<uint8_t>(),
++          header_->common_data(), buf);
++      if (string_size <= SHORT_STRING_SIZE) {
++        // Every row slot has buf_size >= min_buf_size bytes, so a fixed 16-byte copy (inlined
++        // moves instead of a memcpy call per row) stays inside it; bytes past string_size are
++        // never part of a datum.
++        for (int64_t i = 1; i < row_cap; ++i) {
++          MEMCPY(buf + i * buf_size, buf, SHORT_STRING_SIZE);
++        }
++      } else {
++        for (int64_t i = 1; i < row_cap; ++i) {
++          MEMCPY(buf + i * buf_size, buf, string_size);
++        }
+       }
+     }
+ 
+@@ -192,7 +227,7 @@ int ObStringDiffDecoder::batch_decode(
+                 reinterpret_cast<unsigned char *>(str_ptr));
+           } else {
+             header_->copy_string(
+-              ObStringDiffHeader::LeftToRight(),
++              ObShortLeftToRight(),
+               ObStringDiffHeader::LogicTrue<uint8_t>(),
+               cell_data, str_ptr);
+           }
+@@ -224,7 +259,7 @@ int ObStringDiffDecoder::batch_decode(
+                 reinterpret_cast<unsigned char *>(str_ptr));
+           } else {
+             header_->copy_string(
+-              ObStringDiffHeader::LeftToRight(),
++              ObShortLeftToRight(),
+               ObStringDiffHeader::LogicTrue<uint8_t>(),
+               cell_data, str_ptr);
+           }
+diff --git a/src/storage/ddl/ob_ddl_common_storage_impl.cpp b/src/storage/ddl/ob_ddl_common_storage_impl.cpp
+index bd422e99..363de708 100644
+--- a/src/storage/ddl/ob_ddl_common_storage_impl.cpp
++++ b/src/storage/ddl/ob_ddl_common_storage_impl.cpp
+@@ -227,7 +227,12 @@ int oceanbase::storage::ObDDLStorageUtil::report_ddl_sstable_checksum(
+         break;
+       }
+     }
+-    ob_usleep(100L * 1000L);
++    // report_ddl_checksum() writes the checksums with a synchronous inner SQL update, so they are
++    // visible once it returns: only back off after the retries all failed (as before), instead
++    // of delaying every successful report by 100ms on the DDL critical path.
++    if (OB_FAIL(ret)) {
++      ob_usleep(100L * 1000L);
++    }
+   }
+   return ret;
+ }
+diff --git a/src/storage/fts/dict/ob_ft_dat_dict.cpp b/src/storage/fts/dict/ob_ft_dat_dict.cpp
+index 11e8e0cf..89819d05 100644
+--- a/src/storage/fts/dict/ob_ft_dat_dict.cpp
++++ b/src/storage/fts/dict/ob_ft_dat_dict.cpp
+@@ -183,6 +183,8 @@ int ObFTDATBuilder<DATA_TYPE>::build_from_trie(ObFTTrie<DATA_TYPE> &trie)
+       // already logged
+     } else if (OB_FAIL(trie.get_start_word(dat_->start_word_))) {
+     } else if (OB_FAIL(trie.get_end_word(dat_->end_word_))) {
++    } else if (OB_FAIL(finish_layout())) {
++      LOG_WARN("failed to finish dat layout", K(ret));
+     }
+     LOG_INFO("build dat finished", K(dat_->start_word_.get_word()), K(dat_->end_word_.get_word()));
+ 
+@@ -193,6 +195,71 @@ int ObFTDATBuilder<DATA_TYPE>::build_from_trie(ObFTTrie<DATA_TYPE> &trie)
+   return ret;
+ }
+ 
++template <typename DATA_TYPE>
++int ObFTDATBuilder<DATA_TYPE>::finish_layout()
++{
++  int ret = OB_SUCCESS;
++  const int32_t *base = reinterpret_cast<const int32_t *>(dat_->buff + dat_->base_offset_);
++  const int32_t *check = reinterpret_cast<const int32_t *>(dat_->buff + dat_->check_offset_);
++  // ObFTDATReader only reads the cell of a state it has reached (a used index) and the cell
++  // |base[s]| + code of a state s, where code comes from the map, i.e. 1 <= code < next_code_.
++  // So the cells beyond max(highest used index, max |base| + next_code_ - 1) are never read.
++  int64_t max_used = ObFTDAT::FIRST_INDEX;
++  int64_t max_abs_base = 0;
++  for (int64_t i = 0; i < static_cast<int64_t>(dat_->array_size_); ++i) {
++    if (0 != base[i] || 0 != check[i]) {
++      max_used = i;
++      max_abs_base = MAX(max_abs_base, static_cast<int64_t>(abs(base[i])));
++    }
++  }
++  const int64_t cell_num = MAX(max_used + 1, max_abs_base + next_code_);
++  const size_t capacity = ObArrayHashMap::compact_capacity(map_->count());
++  const size_t map_size = ObArrayHashMap::size_of_capacity(capacity);
++  const size_t header_size = static_cast<size_t>(dat_->buff - reinterpret_cast<char *>(dat_));
++  // keep the cells 8-byte aligned relative to the start of the block
++  const size_t cells_offset = ((header_size + map_size + 7) & ~static_cast<size_t>(7)) - header_size;
++  const size_t buffer_size = sizeof(ObFTDAT) + cells_offset + cell_num * sizeof(ObFTDATCell);
++
++  ObFTDAT *new_dat = nullptr;
++  ObArrayHashMap *new_map = nullptr;
++  if (OB_ISNULL(new_dat = static_cast<ObFTDAT *>(alloc_.alloc(buffer_size)))) {
++    ret = OB_ALLOCATE_MEMORY_FAILED;
++  } else {
++    memset(new_dat, 0, buffer_size);
++    MEMCPY(new_dat, dat_, header_size); // words, counters and data offsets stay as they are
++    new_dat->mem_block_size_ = buffer_size;
++    new_dat->array_size_ = cell_num;
++    new_dat->map_offset_ = 0;
++    new_dat->base_offset_ = cells_offset;
++    new_dat->check_offset_ = cells_offset + sizeof(int32_t);
++    new_map = new_dat->get_map();
++    if (OB_FAIL(new_map->init_with_capacity(capacity))) {
++    } else {
++      // any insertion order gives the same lookup results: keys are unique and never removed
++      for (size_t i = 0; OB_SUCC(ret) && i < map_->capacity(); ++i) {
++        const ObArrayHashMap::Entry &entry = map_->entry_at(i);
++        if (entry.used) {
++          ret = new_map->insert(entry.word.get_word(), entry.code);
++        }
++      }
++    }
++    if (OB_SUCC(ret)) {
++      ObFTDATCell *cells = reinterpret_cast<ObFTDATCell *>(new_dat->buff + cells_offset);
++      const int64_t copy_num = MIN(cell_num, static_cast<int64_t>(dat_->array_size_));
++      for (int64_t i = 0; i < copy_num; ++i) {
++        cells[i].base_ = base[i];
++        cells[i].check_ = check[i];
++      }
++      alloc_.free(dat_);
++      dat_ = new_dat;
++      map_ = new_map;
++    } else {
++      alloc_.free(new_dat);
++    }
++  }
++  return ret;
++}
++
+ template <typename DATA_TYPE>
+ int ObFTDATBuilder<DATA_TYPE>::expand()
+ {
+@@ -254,13 +321,11 @@ int ObFTDATReader<DATA_TYPE>::match_with_hit(const ObString &ft_char,
+   int ret = OB_SUCCESS;
+   ObFTWordCode code;
+   hit.set_unmatch();
+-  auto *map = dat_->get_map();
+-  int32_t *base = reinterpret_cast<int32_t *>(dat_->buff + dat_->base_offset_);
+-  int32_t *check = reinterpret_cast<int32_t *>(dat_->buff + dat_->check_offset_);
++  // finished layout: interleaved cells, see ObFTDATBuilder::finish_layout()
++  const ObFTDATCell *cells = reinterpret_cast<const ObFTDATCell *>(dat_->buff + dat_->base_offset_);
+ 
+-  ObFTSingleWord word;
+-  word.set_word(ft_char.ptr(), ft_char.length());
+-  if (OB_FAIL(dat_->get_map()->find(word, code)) && OB_ENTRY_NOT_EXIST != ret) {
++  if (OB_FAIL(dat_->get_map()->find(ft_char.ptr(), ft_char.length(), code))
++      && OB_ENTRY_NOT_EXIST != ret) {
+   } else if (OB_ENTRY_NOT_EXIST == ret) {
+     ret = OB_SUCCESS;
+     hit.set_unmatch();
+@@ -274,11 +339,12 @@ int ObFTDATReader<DATA_TYPE>::match_with_hit(const ObString &ft_char,
+       hit.base_idx_ = 1; // from current to do check;
+     }
+     // from current place to do check
+-    int32_t idx = abs(base[hit.base_idx_]) + code;
++    int32_t idx = abs(cells[hit.base_idx_].base_) + code;
++    const ObFTDATCell &cell = cells[idx];
+ 
+-    if (check[idx] != hit.base_idx_) {
++    if (cell.check_ != hit.base_idx_) {
+       hit.set_unmatch();
+-    } else if (base[idx] < 0) {
++    } else if (cell.base_ < 0) {
+       hit.base_idx_ = idx;
+       hit.end_pos_ = hit.end_pos_ + ft_char.length();
+       hit.char_cnt_++;
+@@ -299,34 +365,45 @@ template class ObFTDATReader<void>;
+ 
+ ObArrayHashMap *ObFTDAT::get_map() { return reinterpret_cast<ObArrayHashMap *>(buff); }
+ 
+-int ObArrayHashMap::find(const ObFTSingleWord &word, ObFTWordCode &code) const
++int ObArrayHashMap::find(const char *ptr, int64_t len, ObFTWordCode &code) const
+ {
+   int ret = OB_ENTRY_NOT_EXIST;
+-  uint64_t hash = word.get_word().hash();
+-  uint64_t index = hash % header_.capacity_;
++  const uint64_t capacity = header_.capacity_;
++  // ObFTSingleWord::set_word() rejects a null pointer or longer input and leaves the word empty
++  const uint8_t word_len = (nullptr != ptr && len >= 0 && len <= ObCharset::MAX_MB_LEN)
++      ? static_cast<uint8_t>(len) : 0;
++  uint64_t index = home_slot(word_hash(ptr, word_len), capacity);
+   while (header_.data[index].used) {
+-    if (header_.data[index].word == word) {
++    if (word_equal(header_.data[index].word, ptr, word_len)) {
+       code = header_.data[index].code;
+       ret = OB_SUCCESS;
+       break;
+     } else {
+-      index = (index + 3) % header_.capacity_;
++      // Same probe sequence as (index + 3) % capacity, without a division per probe.
++      index = index + 3 < capacity ? index + 3 : (index + 3) % capacity;
+     }
+   }
+   return ret;
+ }
+ 
++int ObArrayHashMap::find(const ObFTSingleWord &word, ObFTWordCode &code) const
++{
++  return find(word.word, word.word_len, code);
++}
++
+ int ObArrayHashMap::insert(const ObString &key, ObFTWordCode code)
+ {
+   int ret = OB_SUCCESS;
+-  uint64_t hash = key.hash();
+-  uint64_t index = hash % header_.capacity_;
++  ObFTSingleWord word;
++  word.set_word(key.ptr(), key.length());
++  // hash what find() will compare: the stored word
++  uint64_t index = home_slot(word_hash(word.word, word.word_len), header_.capacity_);
+   while (header_.data[index].used) {
+     index = (index + 3) % header_.capacity_;
+   }
+ 
+   header_.data[index].code = code;
+-  header_.data[index].word.set_word(key.ptr(), key.length());
++  header_.data[index].word = word;
+   header_.data[index].used = true;
+   header_.count_++;
+   return ret;
+@@ -345,6 +422,31 @@ int ObArrayHashMap::init(size_t word_num)
+   return OB_SUCCESS;
+ }
+ 
++int ObArrayHashMap::init_with_capacity(size_t capacity)
++{
++  size_t size = size_of_capacity(capacity);
++  memset(this, 0, size);
++  header_.buffer_size_ = size;
++  header_.capacity_ = capacity;
++  header_.count_ = 0;
++  return OB_SUCCESS;
++}
++
++size_t ObArrayHashMap::compact_capacity(size_t count)
++{
++  constexpr size_t MIN_CAPACITY = 101;
++  size_t capacity = MAX(count * 2 + 1, MIN_CAPACITY);
++  while (0 == capacity % 3) {
++    ++capacity;
++  }
++  return capacity;
++}
++
++size_t ObArrayHashMap::size_of_capacity(size_t capacity)
++{
++  return sizeof(Header) + capacity * sizeof(Entry);
++}
++
+ size_t ObArrayHashMap::estimate_size(size_t word_num)
+ {
+   size_t capacity = estimate_capacity(word_num);
+diff --git a/src/storage/fts/dict/ob_ft_dat_dict.h b/src/storage/fts/dict/ob_ft_dat_dict.h
+index defee6b7..37e346c2 100644
+--- a/src/storage/fts/dict/ob_ft_dat_dict.h
++++ b/src/storage/fts/dict/ob_ft_dat_dict.h
+@@ -58,19 +58,75 @@ public:
+ 
+   static size_t estimate_size(size_t word_num);
+ 
++  // Capacity used when the map of a finished DAT is rebuilt with only the inserted characters:
++  // at most half full, and never a multiple of 3 so that the +3 probe sequence visits every slot.
++  static size_t compact_capacity(size_t count);
++
++  static size_t size_of_capacity(size_t capacity);
++
+   size_t capacity() const { return header_.capacity_; }
+ 
++  size_t count() const { return header_.count_; }
++
++  const Entry &entry_at(size_t index) const { return header_.data[index]; }
++
+   int init(size_t word_num);
+ 
++  int init_with_capacity(size_t capacity);
++
+   // no duplicate should be inserted
+   int insert(const ObString &key, ObFTWordCode code);
+ 
+   int find(const ObFTSingleWord &word, ObFTWordCode &code) const;
+ 
++  // Same result as find() on an ObFTSingleWord set from (ptr, len): a length above
++  // ObCharset::MAX_MB_LEN is rejected by ObFTSingleWord::set_word(), leaving an empty word.
++  int find(const char *ptr, int64_t len, ObFTWordCode &code) const;
++
++private:
++  // Slot hash of a character of at most ObCharset::MAX_MB_LEN bytes: length and bytes packed
++  // into one integer, mixed by a multiply (high 32 bits kept). find() and insert() must agree.
++  static OB_INLINE uint64_t word_hash(const char *ptr, const uint8_t len)
++  {
++    uint64_t key = len;
++    for (uint8_t i = 0; i < len; ++i) {
++      key = (key << 8) | static_cast<uint8_t>(ptr[i]);
++    }
++    return (key * 0x9E3779B97F4A7C15ULL) >> 32;
++  }
++
++  // Home slot of a 32-bit hash: maps it onto [0, capacity) with a multiply and a shift instead
++  // of a 64-bit division.
++  static OB_INLINE uint64_t home_slot(const uint64_t hash, const uint64_t capacity)
++  {
++    return ((hash & 0xFFFFFFFFULL) * capacity) >> 32;
++  }
++
++  // Same test as ObFTSingleWord::operator==, on (ptr, len) and without a memcmp call.
++  static OB_INLINE bool word_equal(const ObFTSingleWord &slot, const char *ptr, const uint8_t len)
++  {
++    bool equal = slot.word_len == len;
++    for (uint8_t i = 0; equal && i < len; ++i) {
++      equal = slot.word[i] == ptr[i];
++    }
++    return equal;
++  }
++
+ private:
+   struct Header header_;
+ } __attribute__((packed));
+ 
++/* @struct ObFTDATCell
++ * @description: one state of a finished DAT. The builder works on separate base and check
++ *   arrays; build_from_trie() finally interleaves them, so a transition reads one cell (one
++ *   cache line) instead of one entry in each of two large arrays.
++ */
++struct ObFTDATCell
++{
++  int32_t base_;
++  int32_t check_;
++} __attribute__((packed));
++
+ /**
+  * @class ObFTDAT
+  * @brief ObFTDATrie data structure, which is a memory block, which contains
+@@ -91,6 +147,9 @@ public:
+   size_t array_size_ = 0;
+ 
+   // start offset of every data block
++  // While building, base and check are two int32_t arrays at base_offset_ and check_offset_.
++  // A finished DAT (what the dictionary cache and ObFTDATReader see) stores array_size_
++  // ObFTDATCell at base_offset_, and check_offset_ points at the check_ of the first cell.
+   size_t map_offset_ = 0;
+   size_t base_offset_ = 0;
+   size_t check_offset_ = 0;
+@@ -145,6 +204,11 @@ public:
+ private:
+   int expand();
+ 
++  // Turn the built DAT into its final layout: a code map sized for the characters it holds
++  // (the build-time map is sized by node count and is ~95% empty) and interleaved base/check
++  // cells cut to the highest index a lookup can reach. Codes and base/check values are unchanged.
++  int finish_layout();
++
+   int encode(const ObString &word, ObFTWordCode &code, bool add);
+ 
+ private:
+diff --git a/src/storage/fts/dict/ob_ft_range_dict.cpp b/src/storage/fts/dict/ob_ft_range_dict.cpp
+index b61365ab..4f4c256a 100644
+--- a/src/storage/fts/dict/ob_ft_range_dict.cpp
++++ b/src/storage/fts/dict/ob_ft_range_dict.cpp
+@@ -378,19 +378,25 @@ int ObFTRangeDict::match_with_hit(const ObString &single_word,
+   return last_hit.dict_->match_with_hit(single_word, last_hit, hit);
+ }
+ 
++// Same sign as ObCharset::strcmp(CS_TYPE_UTF8MB4_BIN, l, r): utf8mb4_bin orders by bytes
++// (ob_strnncoll_mb_bin) and an empty string sorts first. Called twice per range for every
++// character the IK parser looks up, so skip the generic charset dispatch.
++static OB_INLINE int ft_range_word_cmp(const ObString &l, const ObString &r)
++{
++  const int64_t l_len = l.length();
++  const int64_t r_len = r.length();
++  const int64_t min_len = l_len < r_len ? l_len : r_len;
++  const int res = min_len > 0 ? MEMCMP(l.ptr(), r.ptr(), min_len) : 0;
++  return 0 != res ? res : (l_len > r_len ? 1 : (l_len < r_len ? -1 : 0));
++}
++
+ int ObFTRangeDict::find_first_char_range(const ObString &single_word, ObIFTDict *&dict) const
+ {
+   int ret = OB_SUCCESS;
+   bool found = false;
+   for (int i = 0; OB_SUCC(ret) && !found && i < range_dicts_.size(); ++i) {
+-    if (ObCharset::strcmp(ObCollationType::CS_TYPE_UTF8MB4_BIN,
+-                          range_dicts_[i].start_.get_word(),
+-                          single_word)
+-            <= 0
+-        && ObCharset::strcmp(ObCollationType::CS_TYPE_UTF8MB4_BIN,
+-                             range_dicts_[i].end_.get_word(),
+-                             single_word)
+-               >= 0) {
++    if (ft_range_word_cmp(range_dicts_[i].start_.get_word(), single_word) <= 0
++        && ft_range_word_cmp(range_dicts_[i].end_.get_word(), single_word) >= 0) {
+       dict = range_dicts_[i].dict_;
+       found = true;
+     }
+diff --git a/src/storage/fts/dict/ob_gen_dic_loader.cpp b/src/storage/fts/dict/ob_gen_dic_loader.cpp
+index 207bf5b2..a2bdb2a8 100644
+--- a/src/storage/fts/dict/ob_gen_dic_loader.cpp
++++ b/src/storage/fts/dict/ob_gen_dic_loader.cpp
+@@ -125,6 +125,20 @@ int ObGenDicLoader::get_dic_loader(const ObString &parser_name,
+     ret = OB_INVALID_ARGUMENT;
+   } else if (OB_FAIL(dic_loader_key.init(parser_name, charset))) {
+   } else {
++    // Fast path for the common case where the loader already exists (every IK TOKENIZE call asks):
++    // look it up under the read lock. Entries are never removed and the map holds a reference,
++    // and ref counts are atomic, so this is safe; TCRWLock write locking scans all thread slots.
++    TCRLockGuard rguard(lock_);
++    if (OB_SUCC(dic_loader_map_.get_refactored(dic_loader_key, dic_loader))) {
++      ret = loader_handle.set_loader(dic_loader);
++    } else if (OB_HASH_NOT_EXIST == ret) {
++      ret = OB_SUCCESS;
++      dic_loader = nullptr;
++    } else {
++      ret = OB_ERR_UNEXPECTED;
++    }
++  }
++  if (OB_SUCC(ret) && is_inited_ && nullptr == dic_loader) {
+     TCWLockGuard guard(lock_);
+     if (OB_FAIL(dic_loader_map_.get_refactored(dic_loader_key, dic_loader))) {
+       if (OB_HASH_NOT_EXIST == ret) {
+diff --git a/src/storage/fts/ik/ob_ik_arbitrator.h b/src/storage/fts/ik/ob_ik_arbitrator.h
+index 40837f39..6563e042 100644
+--- a/src/storage/fts/ik/ob_ik_arbitrator.h
++++ b/src/storage/fts/ik/ob_ik_arbitrator.h
+@@ -61,7 +61,15 @@ private:
+ 
+ private:
+   ObArenaAllocator alloc_;
+-  hash::ObHashMap<int64_t, ObIKTokenChain *> chains_;
++  // The arbitrator lives on the stack of one parse batch, so its map needs no latch or spin lock.
++  typedef hash::HashMapTypes<int64_t, ObIKTokenChain *>::AllocType ChainMapAllocType;
++  hash::ObHashMap<int64_t, ObIKTokenChain *,
++                  hash::NoPthreadDefendMode,
++                  hash::hash_func<int64_t>,
++                  hash::equal_to<int64_t>,
++                  hash::SimpleAllocer<ChainMapAllocType,
++                                      hash::NodeNumTraits<ChainMapAllocType>::NODE_NUM,
++                                      hash::NoPthreadDefendMode>> chains_;
+ 
+ private:
+   DISALLOW_COPY_AND_ASSIGN(ObIKArbitrator);
+diff --git a/src/storage/fts/ob_fts_parser_helper.cpp b/src/storage/fts/ob_fts_parser_helper.cpp
+index 2c92ee45..4eaf6362 100644
+--- a/src/storage/fts/ob_fts_parser_helper.cpp
++++ b/src/storage/fts/ob_fts_parser_helper.cpp
+@@ -309,6 +309,76 @@ int ObFTParseHelper::segment(
+   return ret;
+ }
+ 
++namespace
++{
++// parse_for_parser_helper() on a default-constructed property is a pure function of
++// (parser name, raw properties): the result holds only numbers and pointers to static literals.
++// TOKENIZE creates a new helper (and re-parses the same JSON) per call, so each thread keeps
++// the last successful result. Errors are never cached.
++struct ObFTPropertyParseCache
++{
++  static constexpr int64_t MAX_LEN = 512;
++  bool valid_ = false;
++  int64_t name_len_ = 0;
++  int64_t props_len_ = 0;
++  char name_[MAX_LEN];
++  char props_[MAX_LEN];
++  ObFTParserProperty property_;
++};
++
++thread_local ObFTPropertyParseCache ft_property_parse_cache;
++
++int parse_property_with_cache(const ObFTParser &parser,
++                              const ObString &parser_name,
++                              const ObString &parser_properties,
++                              ObFTParserProperty &property)
++{
++  int ret = OB_SUCCESS;
++  ObFTPropertyParseCache &cache = ft_property_parse_cache;
++  const ObFTParserProperty default_property;
++  if (!property.is_equal(default_property)) {
++    ret = property.parse_for_parser_helper(parser, parser_properties);
++  } else if (cache.valid_
++             && cache.name_len_ == parser_name.length()
++             && cache.props_len_ == parser_properties.length()
++             && (0 == cache.name_len_ || 0 == MEMCMP(cache.name_, parser_name.ptr(), cache.name_len_))
++             && (0 == cache.props_len_
++                 || 0 == MEMCMP(cache.props_, parser_properties.ptr(), cache.props_len_))) {
++    property = cache.property_;
++  } else if (OB_FAIL(property.parse_for_parser_helper(parser, parser_properties))) {
++  } else if (parser_name.length() <= ObFTPropertyParseCache::MAX_LEN
++             && parser_properties.length() <= ObFTPropertyParseCache::MAX_LEN) {
++    cache.name_len_ = parser_name.length();
++    cache.props_len_ = parser_properties.length();
++    if (cache.name_len_ > 0) {
++      MEMCPY(cache.name_, parser_name.ptr(), cache.name_len_);
++    }
++    if (cache.props_len_ > 0) {
++      MEMCPY(cache.props_, parser_properties.ptr(), cache.props_len_);
++    }
++    cache.property_ = property;
++    cache.valid_ = true;
++  } else {
++    cache.valid_ = false;
++  }
++  return ret;
++}
++// ObFTParser::parse_from_str() and get_desc() are pure functions of the inner parser name
++// ("ik.1"): they tolower-copy and compare it against the built-in names several times. Every
++// TOKENIZE call, DML row and index build task creates a helper for the same few names, so each
++// thread keeps the last name that parsed successfully together with its descriptor (a static
++// object). Failures are never cached.
++struct ObFTParserNameParseCache
++{
++  int64_t len_ = -1;
++  char str_[OB_FT_PARSER_NAME_LENGTH];
++  ObFTParser parser_;
++  const ObIFTParserDesc *desc_ = nullptr;
++};
++
++thread_local ObFTParserNameParseCache ft_parser_name_parse_cache;
++} // namespace
++
+ ObFTParseHelper::ObFTParseHelper()
+     : allocator_(nullptr),
+     parser_desc_(nullptr),
+@@ -330,13 +400,33 @@ int ObFTParseHelper::init(
+     const common::ObString &parser_properties)
+ {
+   int ret = OB_SUCCESS;
++  ObFTParserNameParseCache &name_cache = ft_parser_name_parse_cache;
++  // len_ is -1 or the length of a non-empty name, so an empty name never hits.
++  const bool name_cached = parser_name.length() == name_cache.len_
++      && 0 == MEMCMP(name_cache.str_, parser_name.ptr(), name_cache.len_);
+   if (OB_UNLIKELY(is_inited_)) {
+     ret = OB_INIT_TWICE;
+   } else if (OB_ISNULL(allocator) || OB_UNLIKELY(parser_name.empty())) {
+     ret = OB_INVALID_ARGUMENT;
++  } else if (name_cached) {
++    parser_name_ = name_cache.parser_;
+   } else if (OB_FAIL(parser_name_.parse_from_str(parser_name.ptr(), parser_name.length()))) {
+-  } else if (OB_FAIL(parser_property_.parse_for_parser_helper(parser_name_, parser_properties))) {
++  }
++
++  if (OB_FAIL(ret)) {
++  } else if (OB_FAIL(parse_property_with_cache(parser_name_, parser_name, parser_properties,
++                                               parser_property_))) {
++  } else if (name_cached) {
++    parser_desc_ = name_cache.desc_;
+   } else if (OB_FAIL(parser_name_.get_desc(parser_desc_))) {
++  } else if (OB_NOT_NULL(parser_desc_) && parser_name.length() < OB_FT_PARSER_NAME_LENGTH) {
++    MEMCPY(name_cache.str_, parser_name.ptr(), parser_name.length());
++    name_cache.parser_ = parser_name_;
++    name_cache.desc_ = parser_desc_;
++    name_cache.len_ = parser_name.length();
++  }
++
++  if (OB_FAIL(ret)) {
+   } else if (OB_ISNULL(parser_desc_)) {
+     ret = OB_ERR_UNEXPECTED;
+   } else if (OB_FAIL(set_add_word_flag(*parser_desc_))) {
+diff --git a/src/storage/fts/ob_fts_stop_word.cpp b/src/storage/fts/ob_fts_stop_word.cpp
+index 4cde6a76..41263d22 100644
+--- a/src/storage/fts/ob_fts_stop_word.cpp
++++ b/src/storage/fts/ob_fts_stop_word.cpp
+@@ -195,23 +195,37 @@ int ObAddWord::check_stopword(const ObFTWord &ft_word, bool &is_stopword)
+   return ret;
+ }
+ 
++namespace
++{
++// Updates an existing entry exactly as get_refactored + overwriting set_refactored did: the stored
++// key becomes the latest spelling (keys equal under the collation may differ in bytes) and the
++// count grows by word_freq. Lets groupby_word() hash and lock the bucket once per word.
++struct ObFTWordCountUpdater
++{
++  ObFTWordCountUpdater(const ObFTWord &word, const int64_t word_freq)
++    : word_(word), word_freq_(word_freq) {}
++  void operator()(common::hash::HashMapPair<ObFTWord, int64_t> &entry)
++  {
++    entry.first = word_;
++    entry.second += word_freq_;
++  }
++  const ObFTWord &word_;
++  const int64_t word_freq_;
++};
++} // namespace
++
+ int ObAddWord::groupby_word(const ObFTWord &word, const int64_t word_freq)
+ {
+   int ret = OB_SUCCESS;
+-  int64_t word_count = 0;
+   if (OB_UNLIKELY(word.empty() || word_freq <= 0)) {
+     ret = OB_INVALID_ARGUMENT;
+   } else if (!flag_.groupby_word()) {
+     if (OB_FAIL(word_map_.set_refactored(word, 1/*word count*/))) {
+     }
+-  } else if (OB_FAIL(word_map_.get_refactored(word, word_count)) && OB_HASH_NOT_EXIST != ret) {
+   } else {
+-    if (OB_HASH_NOT_EXIST == ret) {
+-      word_count = 1;
+-    } else {
+-      word_count += word_freq;
+-    }
+-    if (OB_FAIL(word_map_.set_refactored(word, word_count, 1/*overwrite*/))) {
++    // A new word starts at count 1 (as before); an existing one is updated by the callback.
++    ObFTWordCountUpdater updater(word, word_freq);
++    if (OB_FAIL(word_map_.set_or_update(word, 1/*word count*/, updater))) {
+     }
+   }
+   return ret;
+diff --git a/src/storage/retrieval/ob_sparse_bmw_iter.cpp b/src/storage/retrieval/ob_sparse_bmw_iter.cpp
+index bd54e3a0..827bfb88 100644
+--- a/src/storage/retrieval/ob_sparse_bmw_iter.cpp
++++ b/src/storage/retrieval/ob_sparse_bmw_iter.cpp
+@@ -117,6 +117,11 @@ int ObSRBMWIterImpl::top_k_search()
+     } else {
+       status_ = BMWStatus::FINISHED;
+     }
++  } else if (use_exhaustive_top_k()) {
++    if (OB_FAIL(exhaustive_top_k_search())) {
++    } else {
++      status_ = BMWStatus::FINISHED;
++    }
+   } else if (OB_FAIL(init_before_wand_process())) {
+   } else {
+     status_ = BMWStatus::FIND_NEXT_PIVOT;
+@@ -214,6 +219,41 @@ int ObSRBMWIterImpl::build_top_k_heap()
+ }
+ 
+ 
++bool ObSRBMWIterImpl::has_unit_weights() const
++{
++  bool unit = 1.0 == iter_param_->field_boost_;
++  const ObIArray<double> *dim_weights = iter_param_->dim_weights_;
++  for (int64_t i = 0; unit && OB_NOT_NULL(dim_weights) && i < dim_weights->count(); ++i) {
++    unit = 1.0 == dim_weights->at(i);
++  }
++  return unit;
++}
++
++// Scores every remaining document in id order with the same merge, relevance collection and
++// top-k insertion (process_collected_row) as build_top_k_heap(). WAND visits candidate documents
++// in the same id order and only skips a document whose score bound is not above the current
++// top-k threshold; such a document is never inserted (insertion needs a strictly greater
++// relevance), so after every document both ways leave the same heap, and project the same rows.
++int ObSRBMWIterImpl::exhaustive_top_k_search()
++{
++  int ret = OB_SUCCESS;
++  bool need_project = true;
++  double relevance = 0.0;
++  const ObDatum *id_datum = nullptr;
++  // build_top_k_heap() returned with the merge heap filled for the next document
++  while (OB_SUCC(ret)) {
++    if (OB_FAIL(collect_dims_by_id(id_datum, relevance, need_project))) {
++    } else if (OB_FAIL(fill_merge_heap())) {
++      if (OB_UNLIKELY(OB_ITER_END != ret)) {
++      }
++    }
++  }
++  if (OB_ITER_END == ret) {
++    ret = OB_SUCCESS;
++  }
++  return ret;
++}
++
+ int ObSRBMWIterImpl::process_collected_row(const ObDatum &id_datum, const double relevance)
+ {
+   int ret = OB_SUCCESS;
+diff --git a/src/storage/retrieval/ob_sparse_bmw_iter.h b/src/storage/retrieval/ob_sparse_bmw_iter.h
+index 11ccf852..7aee1a09 100644
+--- a/src/storage/retrieval/ob_sparse_bmw_iter.h
++++ b/src/storage/retrieval/ob_sparse_bmw_iter.h
+@@ -42,6 +42,13 @@ public:
+ protected:
+   virtual int process_collected_row(const ObDatum &id_datum, const double relevance) override;
+   virtual int init_before_wand_process() { return OB_SUCCESS; }
++  // Decided after build_top_k_heap(): score every remaining document instead of running WAND
++  // (see exhaustive_top_k_search). Only valid when the WAND phase and the merge produce the same
++  // relevance for a document, i.e. dimension weights and field boost are all exactly 1.0
++  // (WAND pushes unweighted dimension scores, fill_merge_heap() weighted ones).
++  virtual bool use_exhaustive_top_k() { return false; }
++  bool has_unit_weights() const;
++  virtual int exhaustive_top_k_search();
+ 
+   int top_k_search();
+   int build_top_k_heap();
+diff --git a/src/storage/retrieval/ob_sparse_daat_iter.cpp b/src/storage/retrieval/ob_sparse_daat_iter.cpp
+index fd8e2993..3b9ea6b5 100644
+--- a/src/storage/retrieval/ob_sparse_daat_iter.cpp
++++ b/src/storage/retrieval/ob_sparse_daat_iter.cpp
+@@ -25,6 +25,7 @@ namespace storage
+ 
+ ObSRMergeCmp::ObSRMergeCmp()
+   : cmp_func_(nullptr),
++    binary16_id_(false),
+     iter_ids_(nullptr),
+     is_inited_(false)
+ {
+@@ -41,6 +42,7 @@ int ObSRMergeCmp::init(
+     iter_ids_ = iter_ids;
+     common::ObDatumBasicFuncs *basic_funcs = ObDatumFuncs::get_basic_func(id_meta.type_, id_meta.cs_type_);
+     cmp_func_ = basic_funcs->null_first_cmp_;
++    binary16_id_ = sr_is_binary_string_id(id_meta.type_, id_meta.cs_type_);
+     if (OB_ISNULL(cmp_func_)) {
+       ret = OB_ERR_UNEXPECTED;
+     } else {
+@@ -60,8 +62,11 @@ int ObSRMergeCmp::cmp(
+     ret = OB_NOT_INIT;
+   } else {
+     int tmp_ret = 0;
+-    if (OB_FAIL(cmp_func_(
+-            get_id_datum(l.iter_idx_), get_id_datum(r.iter_idx_), tmp_ret, nullptr))) {
++    const ObDatum &l_id = get_id_datum(l.iter_idx_);
++    const ObDatum &r_id = get_id_datum(r.iter_idx_);
++    if (binary16_id_ && sr_cmp_binary16(l_id, r_id, tmp_ret)) {
++      cmp_ret = tmp_ret;
++    } else if (OB_FAIL(cmp_func_(l_id, r_id, tmp_ret, nullptr))) {
+     } else {
+       cmp_ret = tmp_ret;
+     }
+@@ -76,6 +81,7 @@ ObSRDaaTIterImpl::ObSRDaaTIterImpl()
+     dim_iters_(nullptr),
+     merge_cmp_(),
+     merge_heap_(nullptr),
++    simple_merger_(nullptr),
+     relevance_collector_(nullptr),
+     iter_domain_ids_(),
+     buffered_domain_ids_(),
+@@ -147,6 +153,7 @@ void ObSRDaaTIterImpl::reset()
+     merge_heap_->~ObSRMergeHeap();
+     merge_heap_ = nullptr;
+   }
++  simple_merger_ = nullptr;
+   if (OB_NOT_NULL(relevance_collector_)) {
+     relevance_collector_->reset();
+     relevance_collector_ = nullptr;
+@@ -271,14 +278,56 @@ int ObSRDaaTIterImpl::do_one_merge_round(int64_t &count)
+   return ret;
+ }
+ 
++namespace
++{
++// Merge heap call adaptors for the per-document loop below. SimpleHeapOps calls the simple merger
++// through its concrete type (qualified calls, so they are not virtual and can be inlined);
++// VirtualHeapOps goes through the ObSRMergeHeap interface as before.
++struct SimpleHeapOps
++{
++  ObSRSimpleMerger &heap_;
++  OB_INLINE int push(const ObSRMergeItem &item) { return heap_.ObSRSimpleMerger::push(item); }
++  OB_INLINE int top(const ObSRMergeItem *&item) { return heap_.ObSRSimpleMerger::top(item); }
++  OB_INLINE int pop() { return heap_.ObSRSimpleMerger::pop(); }
++  OB_INLINE int rebuild() { return heap_.ObSRSimpleMerger::rebuild(); }
++  OB_INLINE bool empty() const { return heap_.ObSRSimpleMerger::empty(); }
++  OB_INLINE bool is_unique_champion() const { return heap_.ObSRSimpleMerger::is_unique_champion(); }
++};
++
++struct VirtualHeapOps
++{
++  ObSRMergeHeap &heap_;
++  OB_INLINE int push(const ObSRMergeItem &item) { return heap_.push(item); }
++  OB_INLINE int top(const ObSRMergeItem *&item) { return heap_.top(item); }
++  OB_INLINE int pop() { return heap_.pop(); }
++  OB_INLINE int rebuild() { return heap_.rebuild(); }
++  OB_INLINE bool empty() const { return heap_.empty(); }
++  OB_INLINE bool is_unique_champion() const { return heap_.is_unique_champion(); }
++};
++} // namespace
++
+ int ObSRDaaTIterImpl::fill_merge_heap()
++{
++  return nullptr != simple_merger_
++      ? inner_fill_merge_heap(SimpleHeapOps{*simple_merger_})
++      : inner_fill_merge_heap(VirtualHeapOps{*merge_heap_});
++}
++
++template <typename HeapOps>
++int ObSRDaaTIterImpl::inner_fill_merge_heap(HeapOps heap)
+ {
+   int ret = OB_SUCCESS;
+   ObSRMergeItem item;
++  // Per-posting loop: indexes are in range by construction (iter_idx < dim count, the arrays are
++  // sized to it in init()), so read the arrays directly instead of the asserting at().
++  const int64_t *round_iter_idxes = next_round_iter_idxes_.get_data();
++  ObISRDaaTDimIter **dims = dim_iters_->get_data();
++  const ObDatum **domain_ids = iter_domain_ids_.get_data();
++  const double *dim_weights = OB_NOT_NULL(iter_param_->dim_weights_) ? iter_param_->dim_weights_->get_data() : nullptr;
+   for (int64_t i = 0; OB_SUCC(ret) && i < next_round_cnt_; ++i) {
+-    const int64_t iter_idx = next_round_iter_idxes_[i];
++    const int64_t iter_idx = round_iter_idxes[i];
+     ObISRDaaTDimIter *dim_iter = nullptr;
+-    if (OB_ISNULL(dim_iter = dim_iters_->at(iter_idx))) {
++    if (OB_ISNULL(dim_iter = dims[iter_idx])) {
+       ret = OB_ERR_UNEXPECTED;
+     } else if (OB_FAIL(dim_iter->get_next_row())) {
+       if (OB_UNLIKELY(OB_ITER_END != ret)) {
+@@ -287,19 +336,19 @@ int ObSRDaaTIterImpl::fill_merge_heap()
+         ret = OB_SUCCESS;
+       }
+     } else if (OB_FAIL(dim_iter->get_curr_score(item.relevance_))) {
+-    } else if (OB_NOT_NULL(iter_param_->dim_weights_) && FALSE_IT(item.relevance_ = item.relevance_ * iter_param_->field_boost_ * iter_param_->dim_weights_->at(iter_idx))) {
+-    } else if (OB_FAIL(dim_iter->get_curr_id(iter_domain_ids_[iter_idx]))) {
++    } else if (OB_NOT_NULL(dim_weights) && FALSE_IT(item.relevance_ = item.relevance_ * iter_param_->field_boost_ * dim_weights[iter_idx])) {
++    } else if (OB_FAIL(dim_iter->get_curr_id(domain_ids[iter_idx]))) {
+     } else if (FALSE_IT(item.iter_idx_ = iter_idx)) {
+-    } else if (OB_FAIL(merge_heap_->push(item))) {
++    } else if (OB_FAIL(heap.push(item))) {
+     } else {
+       LOG_DEBUG("push item to merge heap", K(ret), K(i), K(iter_idx), K(next_round_cnt_), K(item), K(iter_domain_ids_[iter_idx]));
+     }
+   }
+ 
+   if (OB_FAIL(ret)) {
+-  } else if (merge_heap_->empty()) {
++  } else if (heap.empty()) {
+     ret = OB_ITER_END;
+-  } else if (0 != next_round_cnt_ && OB_FAIL(merge_heap_->rebuild())) {
++  } else if (0 != next_round_cnt_ && OB_FAIL(heap.rebuild())) {
+   } else {
+     next_round_cnt_ = 0;
+   }
+@@ -307,6 +356,15 @@ int ObSRDaaTIterImpl::fill_merge_heap()
+ }
+ 
+ int ObSRDaaTIterImpl::collect_dims_by_id(const ObDatum *&id_datum, double &relevance, bool &got_valid_id)
++{
++  return nullptr != simple_merger_
++      ? inner_collect_dims_by_id(SimpleHeapOps{*simple_merger_}, id_datum, relevance, got_valid_id)
++      : inner_collect_dims_by_id(VirtualHeapOps{*merge_heap_}, id_datum, relevance, got_valid_id);
++}
++
++template <typename HeapOps>
++int ObSRDaaTIterImpl::inner_collect_dims_by_id(
++    HeapOps heap, const ObDatum *&id_datum, double &relevance, bool &got_valid_id)
+ {
+   int ret = OB_SUCCESS;
+ 
+@@ -316,21 +374,21 @@ int ObSRDaaTIterImpl::collect_dims_by_id(const ObDatum *&id_datum, double &relev
+   relevance = 0.0;
+   got_valid_id = false;
+ 
+-  while (OB_SUCC(ret) && !merge_heap_->empty() && !curr_doc_end) {
+-    if (merge_heap_->is_unique_champion()) {
++  while (OB_SUCC(ret) && !heap.empty() && !curr_doc_end) {
++    if (heap.is_unique_champion()) {
+       curr_doc_end = true;
+     }
+-    if (OB_FAIL(merge_heap_->top(top_item))) {
++    if (OB_FAIL(heap.top(top_item))) {
+     } else if (OB_FAIL(relevance_collector_->collect_one_dim(top_item->iter_idx_, top_item->relevance_))) {
+     } else if (FALSE_IT(iter_idx = top_item->iter_idx_)) {
+-    } else if (OB_FAIL(merge_heap_->pop())) {
++    } else if (OB_FAIL(heap.pop())) {
+     } else {
+-      next_round_iter_idxes_[next_round_cnt_++] = iter_idx;
++      next_round_iter_idxes_.get_data()[next_round_cnt_++] = iter_idx;  // at most one per dimension
+     }
+   }
+ 
+   if (OB_SUCC(ret)) {
+-    id_datum = iter_domain_ids_[iter_idx];
++    id_datum = iter_domain_ids_.get_data()[iter_idx];
+     if (OB_ISNULL(id_datum)) {
+       ret = OB_ERR_UNEXPECTED;
+     } else if (OB_FAIL(relevance_collector_->get_result(relevance, got_valid_id))) {
+@@ -346,6 +404,19 @@ int ObSRDaaTIterImpl::process_collected_row(const ObDatum &id_datum, const doubl
+   return OB_SUCCESS;
+ }
+ 
++// The pushed-down MATCH filter is normally BOOL(relevance projection). Over a double argument
++// ObExprBool evaluates calc_bool_expr_for_double_type: the result is 1 iff the value != 0, and the
++// value it reads is the (non-null) relevance of the current row.
++static OB_INLINE bool is_bool_of_relevance_filter(const ObExpr *filter_expr, const ObExpr *relevance_proj_expr)
++{
++  return T_OP_BOOL == filter_expr->type_
++      && 1 == filter_expr->arg_cnt_
++      && nullptr != filter_expr->args_
++      && relevance_proj_expr == filter_expr->args_[0]
++      && (ObDoubleType == relevance_proj_expr->datum_meta_.type_
++          || ObUDoubleType == relevance_proj_expr->datum_meta_.type_);
++}
++
+ int ObSRDaaTIterImpl::filter_on_demand(const int64_t count, const double relevance, bool &need_project)
+ {
+   int ret = OB_SUCCESS;
+@@ -359,6 +430,11 @@ int ObSRDaaTIterImpl::filter_on_demand(const int64_t count, const double relevan
+   } else if (eval_ctx->is_vectorized()) {
+     if (OB_UNLIKELY(count >= eval_ctx->max_batch_size_)) {
+       ret = OB_ERR_UNEXPECTED;
++    } else if (is_bool_of_relevance_filter(filter_expr, relevance_proj_expr)) {
++      // Only the verdict is needed: relevance_proj_expr is set whenever there is a filter, so
++      // need_project_relevance() holds and project_results() writes the relevance datum and
++      // evaluated flag of every row this batch outputs.
++      need_project = (0 != relevance);
+     } else {
+       guard.set_batch_idx(count);
+       ObDatum &relevance_proj_datum = relevance_proj_expr->locate_datum_for_write(*eval_ctx);
+@@ -396,8 +472,9 @@ int ObSRDaaTIterImpl::cache_result(int64_t &count, const ObDatum &id_datum, cons
+   } else if (OB_UNLIKELY(count >= buffered_domain_ids_.count() || count >= buffered_relevances_.count())) {
+     ret = OB_INVALID_ARGUMENT;
+   } else {
+-    buffered_domain_ids_[count].from_datum(id_datum);
+-    buffered_relevances_[count] = relevance;
++    // count is bounds-checked just above
++    buffered_domain_ids_.get_data()[count].from_datum(id_datum);
++    buffered_relevances_.get_data()[count] = relevance;
+     ++count;
+     ++output_row_cnt_;
+     if (limit_param->is_valid() && output_row_cnt_ >= limit) {
+@@ -415,12 +492,34 @@ int ObSRDaaTIterImpl::project_results(const int64_t count)
+   ObEvalCtx *eval_ctx = iter_param_->eval_ctx_;
+   ObEvalCtx::BatchInfoScopeGuard guard(*eval_ctx);
+ 
+-  if (eval_ctx->is_vectorized()) {
++  if (eval_ctx->is_vectorized() && id_proj_expr->is_batch_result() && count > 0
++      && (!iter_param_->need_project_relevance() || relevance_proj_expr->is_batch_result())) {
++    // Same writes as the row-by-row loop below: for a batch-result expression,
++    // locate_datum_for_write() at batch index i is datum i with its pointer reset to reserved
++    // buffer i, which locate_datums_for_update() does for [0, count); the evaluated flags of
++    // [0, count) are set; set_evaluated_projected() only marks the expression.
++    ObDatum *id_datums = id_proj_expr->locate_datums_for_update(*eval_ctx, count);
++    const ObDocIdExt *ids = buffered_domain_ids_.get_data();
++    for (int64_t i = 0; i < count; ++i) {
++      set_datum_func_(id_datums[i], ids[i]);
++    }
++    id_proj_expr->get_evaluated_flags(*eval_ctx).set_all(count);
++    id_proj_expr->set_evaluated_projected(*eval_ctx);
++    if (iter_param_->need_project_relevance()) {
++      ObDatum *relevance_datums = relevance_proj_expr->locate_datums_for_update(*eval_ctx, count);
++      const double *relevances = buffered_relevances_.get_data();
++      for (int64_t i = 0; i < count; ++i) {
++        relevance_datums[i].set_double(relevances[i]);
++      }
++      relevance_proj_expr->get_evaluated_flags(*eval_ctx).set_all(count);
++      relevance_proj_expr->set_evaluated_projected(*eval_ctx);
++    }
++  } else if (eval_ctx->is_vectorized()) {
+     sql::ObBitVector &id_evaluated_flags = id_proj_expr->get_evaluated_flags(*eval_ctx);
+     for (int64_t i = 0; i < count; ++i) {
+       guard.set_batch_idx(i);
+       ObDatum &id_proj_datum = id_proj_expr->locate_datum_for_write(*eval_ctx);
+-      set_datum_func_(id_proj_datum, buffered_domain_ids_[i]);
++      set_datum_func_(id_proj_datum, buffered_domain_ids_.get_data()[i]);
+       id_evaluated_flags.set(i);
+       id_proj_expr->set_evaluated_projected(*eval_ctx);
+     }
+@@ -429,7 +528,7 @@ int ObSRDaaTIterImpl::project_results(const int64_t count)
+       for (int64_t i = 0; i < count; ++i) {
+         guard.set_batch_idx(i);
+         ObDatum &relevance_proj_datum = relevance_proj_expr->locate_datum_for_write(*eval_ctx);
+-        relevance_proj_datum.set_double(buffered_relevances_[i]);
++        relevance_proj_datum.set_double(buffered_relevances_.get_data()[i]);
+         relevance_evaluated_flags.set(i);
+         relevance_proj_expr->set_evaluated_projected(*eval_ctx);
+       }
+@@ -458,6 +557,7 @@ int ObSRDaaTIterImpl::init_merge_heap(const int64_t count)
+       ret = OB_ALLOCATE_MEMORY_FAILED;
+     } else {
+       merge_heap_ = simple_merge;
++      simple_merger_ = simple_merge;
+     }
+   } else if (OB_ISNULL(loser_tree = OB_NEWx(ObSRLoserTree, iter_allocator_, merge_cmp_))) {
+     ret = OB_ALLOCATE_MEMORY_FAILED;
+diff --git a/src/storage/retrieval/ob_sparse_daat_iter.h b/src/storage/retrieval/ob_sparse_daat_iter.h
+index 11fdd0bd..0f3ec25a 100644
+--- a/src/storage/retrieval/ob_sparse_daat_iter.h
++++ b/src/storage/retrieval/ob_sparse_daat_iter.h
+@@ -19,6 +19,7 @@
+ 
+ #include "ob_i_sparse_retrieval_iter.h"
+ #include "ob_sparse_utils.h"
++#include "ob_sr_id_cmp.h"
+ #include "storage/access/ob_scan_merge_loser_tree.h"
+ #include "storage/access/ob_simple_rows_merger.h"
+ 
+@@ -48,12 +49,17 @@ struct ObSRMergeCmp
+ private:
+   inline const ObDatum &get_id_datum(const int64_t iter_idx)
+   {
+-    const ObDatum *datum = iter_ids_->at(iter_idx);
++    // Called twice per heap comparison: check the bound inline and only go through the
++    // asserting at() when it fails.
++    const ObDatum *datum = OB_LIKELY(iter_idx >= 0 && iter_idx < iter_ids_->count())
++        ? iter_ids_->get_data()[iter_idx]
++        : iter_ids_->at(iter_idx);
+     OB_ASSERT(nullptr != datum);
+     return *datum;
+   }
+ private:
+   common::ObDatumCmpFuncType cmp_func_;
++  bool binary16_id_; // ids are binary-collation strings: 16-byte pairs compare inline (sr_cmp_binary16)
+   // TODO: if memory lifetime of docid datum is guaranteed by dim_iters, we can use pointer to datum directly
+   //       and avoid deep copy into merge heap here
+   const ObFixedArray<const ObDatum *, ObIAllocator> *iter_ids_;
+@@ -93,12 +99,20 @@ protected:
+   virtual int cache_result(int64_t &count, const ObDatum &id_datum, const double relevance);
+   virtual int project_results(const int64_t count);
+   int init_merge_heap(const int64_t count);
++private:
++  template <typename HeapOps>
++  int inner_fill_merge_heap(HeapOps heap);
++  template <typename HeapOps>
++  int inner_collect_dims_by_id(HeapOps heap, const ObDatum *&id_datum, double &relevance, bool &got_valid_id);
+ protected:
+   ObIAllocator *iter_allocator_;
+   ObSparseRetrievalMergeParam *iter_param_;
+   ObIArray<ObISRDaaTDimIter *> *dim_iters_;
+   ObSRMergeCmp merge_cmp_;
+   ObSRMergeHeap *merge_heap_;
++  // Same object as merge_heap_ when init_merge_heap() created a simple merger, so the per-document
++  // merge loop can call it without virtual dispatch; nullptr for the loser tree.
++  ObSRSimpleMerger *simple_merger_;
+   ObSRDaaTRelevanceCollector *relevance_collector_;
+   ObFixedArray<const ObDatum *, ObIAllocator> iter_domain_ids_; // record every dim iter's output domain id, one (ObDatum *) for one dim iter
+   ObFixedArray<ObDocIdExt, ObIAllocator> buffered_domain_ids_; // cache for output
+diff --git a/src/storage/retrieval/ob_sparse_retrieval_util.h b/src/storage/retrieval/ob_sparse_retrieval_util.h
+index 40f979cf..a30d276c 100644
+--- a/src/storage/retrieval/ob_sparse_retrieval_util.h
++++ b/src/storage/retrieval/ob_sparse_retrieval_util.h
+@@ -19,6 +19,7 @@
+ 
+ #include "common/datum/ob_datum.h"
+ #include "share/datum/ob_datum_funcs.h"
++#include "ob_sr_id_cmp.h"
+ 
+ namespace oceanbase
+ {
+@@ -28,13 +29,14 @@ namespace storage
+ class ObDomainIdCmp
+ {
+ public:
+-  ObDomainIdCmp() : cmp_func_(nullptr) {}
++  ObDomainIdCmp() : cmp_func_(nullptr), binary16_(false) {}
+   ~ObDomainIdCmp() {}
+   inline int init(const ObObjMeta &obj_meta);
+   inline int compare(const ObDatum &lhs, const ObDatum &rhs, int &cmp_ret) const;
+-  inline void reset() { cmp_func_ = nullptr; }
++  inline void reset() { cmp_func_ = nullptr; binary16_ = false; }
+ private:
+   common::ObDatumCmpFuncType cmp_func_;
++  bool binary16_; // binary-collation string ids: 16-byte pairs compare inline (sr_cmp_binary16)
+   DISALLOW_COPY_AND_ASSIGN(ObDomainIdCmp);
+ };
+ 
+@@ -52,6 +54,7 @@ int ObDomainIdCmp::init(const ObObjMeta &obj_meta)
+       STORAGE_LOG(WARN,"failed to get basic functions", K(ret), K(obj_meta));
+     } else {
+       cmp_func_ = id_basic_funcs->null_first_cmp_;
++      binary16_ = sr_is_binary_string_id(obj_meta.get_type(), obj_meta.get_collation_type());
+     }
+   }
+   return ret;
+@@ -78,6 +81,7 @@ int ObDomainIdCmp::compare(const ObDatum &lhs, const ObDatum &rhs, int &cmp_ret)
+     } else {
+       ret = OB_ERR_UNEXPECTED;
+     }
++  } else if (binary16_ && sr_cmp_binary16(lhs, rhs, cmp_ret)) {
+   } else {
+     ret = cmp_func_(lhs, rhs, cmp_ret, nullptr);
+   }
+diff --git a/src/storage/retrieval/ob_sparse_utils.h b/src/storage/retrieval/ob_sparse_utils.h
+index f076bce2..58107238 100644
+--- a/src/storage/retrieval/ob_sparse_utils.h
++++ b/src/storage/retrieval/ob_sparse_utils.h
+@@ -37,6 +37,9 @@ struct ObSRDaaTRelevanceCollector
+   virtual void reuse() = 0;
+   virtual int collect_one_dim(const int64_t dim_idx, const double relevance) = 0;
+   virtual int get_result(double &relevance, bool &is_valid) = 0;
++  // true (with its threshold) iff this collector sums the dimension relevances and accepts a
++  // document matched by at least should_match dimensions, i.e. ObSRDaaTInnerProductRelevanceCollector
++  virtual bool get_inner_product_should_match(int64_t &should_match) const { return false; }
+ };
+ 
+ struct ObSRDaaTInnerProductRelevanceCollector : ObSRDaaTRelevanceCollector
+@@ -52,6 +55,11 @@ struct ObSRDaaTInnerProductRelevanceCollector : ObSRDaaTRelevanceCollector
+   virtual void reuse() override;
+   virtual int collect_one_dim(const int64_t dim_idx, const double) override;
+   virtual int get_result(double &relevance, bool &is_valid) override;
++  virtual bool get_inner_product_should_match(int64_t &should_match) const override
++  {
++    should_match = should_match_;
++    return true;
++  }
+ private:
+   double total_relevance_;
+   int64_t matched_cnt_;
+diff --git a/src/storage/retrieval/ob_sr_id_cmp.h b/src/storage/retrieval/ob_sr_id_cmp.h
+new file mode 100644
+index 00000000..cdec61d2
+--- /dev/null
++++ b/src/storage/retrieval/ob_sr_id_cmp.h
+@@ -0,0 +1,68 @@
++/*
++ * Copyright (c) 2025 OceanBase.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#ifndef OB_SR_ID_CMP_H_
++#define OB_SR_ID_CMP_H_
++
++#include "common/datum/ob_datum.h"
++#include "common/object/ob_obj_type.h"
++
++namespace oceanbase
++{
++namespace storage
++{
++// Domain (doc) ids of a full-text index are 16-byte binary-collation strings. The binary
++// collation orders by memcmp on the common length and then by length, so two 16-byte values
++// order exactly as their two big-endian 64-bit words. The retrieval loops compare ids once or
++// more per posting; this avoids an indirect compare call plus a memcmp call each time.
++
++// true for an id type whose null-first compare function is the binary string compare
++OB_INLINE bool sr_is_binary_string_id(const common::ObObjType type, const common::ObCollationType cs_type)
++{
++  return (common::ObVarcharType == type || common::ObCharType == type) && common::CS_TYPE_BINARY == cs_type;
++}
++
++OB_INLINE uint64_t sr_load_be64(const char *ptr)
++{
++  uint64_t v = 0;
++  MEMCPY(&v, ptr, sizeof(v));
++  return __builtin_bswap64(v);
++}
++
++// Compares two non-null 16-byte values (only the sign of cmp is meaningful, as for the compare
++// functions); returns false, leaving cmp untouched, for any other pair.
++OB_INLINE bool sr_cmp_binary16(const common::ObDatum &l, const common::ObDatum &r, int &cmp)
++{
++  bool done = false;
++  if (!l.is_null() && !r.is_null() && 16 == l.len_ && 16 == r.len_) {
++    const uint64_t lh = sr_load_be64(l.ptr_);
++    const uint64_t rh = sr_load_be64(r.ptr_);
++    if (lh != rh) {
++      cmp = lh < rh ? -1 : 1;
++    } else {
++      const uint64_t ll = sr_load_be64(l.ptr_ + 8);
++      const uint64_t rl = sr_load_be64(r.ptr_ + 8);
++      cmp = ll < rl ? -1 : (ll > rl ? 1 : 0);
++    }
++    done = true;
++  }
++  return done;
++}
++
++} // namespace storage
++} // namespace oceanbase
++
++#endif // OB_SR_ID_CMP_H_
+diff --git a/src/storage/retrieval/ob_text_daat_iter.cpp b/src/storage/retrieval/ob_text_daat_iter.cpp
+index 7836d0f1..f74c7f0d 100644
+--- a/src/storage/retrieval/ob_text_daat_iter.cpp
++++ b/src/storage/retrieval/ob_text_daat_iter.cpp
+@@ -34,6 +34,9 @@ int ObTextDaaTIter::init(const ObTextDaaTParam &param)
+   } else {
+     mode_flag_ = param.mode_flag_;
+     function_lookup_mode_ = param.function_lookup_mode_;
++    if (OB_FAIL(init_fast_merge(param))) {
++      LOG_WARN("failed to init fast merge", K(ret));
++    }
+   }
+   return ret;
+ }
+@@ -47,9 +50,180 @@ void ObTextDaaTIter::reset()
+       static_cast<ObTextRetrievalDaaTTokenIter *>(dim_iters_->at(i))->reset();
+     }
+   }
++  fast_merge_ = false;
++  fast_id_cmp_ = FAST_ID_CMP_GENERIC;
++  fast_should_match_ = 0;
++  fast_id_cmp_func_ = nullptr;
++  fast_relevances_.reset();
++  fast_active_.reset();
+   ObSRDaaTIterImpl::reset();
+ }
+ 
++// The per-document merge of ObSRDaaTIterImpl (fill_merge_heap + collect_dims_by_id) goes through
++// a merge heap with a compare function pointer per comparison and several virtual calls per
++// posting. For the common case (inner-product relevance, i.e. natural language mode, over a few
++// token iterators) the same merge is done here directly:
++// - the dimensions consumed by the previous document are advanced (fill_merge_heap);
++// - the smallest current doc id is found by a linear scan; equal ids are taken in ascending
++//   dimension index, which is the order both the simple merger and the loser tree pop them;
++// - their relevances are summed in that order starting from 0.0, exactly as
++//   ObSRDaaTInnerProductRelevanceCollector does, and the document is valid iff at least
++//   should_match dimensions matched;
++// - filtering, offset/limit and buffering use the same functions as the generic path.
++int ObTextDaaTIter::init_fast_merge(const ObTextDaaTParam &param)
++{
++  int ret = OB_SUCCESS;
++  static constexpr int64_t FAST_MERGE_MAX_DIM_CNT = 8;
++  const int64_t dim_cnt = OB_ISNULL(dim_iters_) ? 0 : dim_iters_->count();
++  int64_t should_match = 0;
++  bool usable = dim_cnt > 0 && dim_cnt <= FAST_MERGE_MAX_DIM_CNT
++      && OB_NOT_NULL(relevance_collector_)
++      && relevance_collector_->get_inner_product_should_match(should_match)
++      && OB_NOT_NULL(iter_param_) && OB_NOT_NULL(iter_param_->id_proj_expr_);
++  for (int64_t i = 0; usable && i < dim_cnt; ++i) {
++    const ObISRDaaTDimIter *dim_iter = dim_iters_->at(i);
++    usable = OB_NOT_NULL(dim_iter)
++        && static_cast<const ObTextRetrievalDaaTTokenIter *>(dim_iter)->has_relevance_expr();
++  }
++  fast_merge_ = false;
++  if (usable) {
++    const sql::ObDatumMeta &id_meta = iter_param_->id_proj_expr_->datum_meta_;
++    common::ObDatumBasicFuncs *basic_funcs = ObDatumFuncs::get_basic_func(id_meta.type_, id_meta.cs_type_);
++    if (OB_ISNULL(basic_funcs) || OB_ISNULL(fast_id_cmp_func_ = basic_funcs->null_first_cmp_)) {
++      // keep the generic merge
++    } else if (FALSE_IT(fast_relevances_.set_allocator(iter_allocator_))) {
++    } else if (OB_FAIL(fast_relevances_.init(dim_cnt))) {
++    } else if (OB_FAIL(fast_relevances_.prepare_allocate(dim_cnt))) {
++    } else if (FALSE_IT(fast_active_.set_allocator(iter_allocator_))) {
++    } else if (OB_FAIL(fast_active_.init(dim_cnt))) {
++    } else if (OB_FAIL(fast_active_.prepare_allocate(dim_cnt))) {
++    } else {
++      if (sr_is_binary_string_id(id_meta.type_, id_meta.cs_type_)) {
++        fast_id_cmp_ = FAST_ID_CMP_BINARY16;
++      } else if (common::ObUInt64Type == id_meta.type_) {
++        fast_id_cmp_ = FAST_ID_CMP_UINT64;
++      } else {
++        fast_id_cmp_ = FAST_ID_CMP_GENERIC;
++      }
++      fast_should_match_ = should_match;
++      reset_fast_active();
++      fast_merge_ = true;
++    }
++  }
++  return ret;
++}
++
++void ObTextDaaTIter::reset_fast_active()
++{
++  for (int64_t i = 0; i < fast_active_.count(); ++i) {
++    fast_active_.get_data()[i] = true;
++  }
++}
++
++// Same sign as fast_id_cmp_func_ (the merge heap's null-first compare of the id type), see
++// sr_cmp_binary16 for binary-collation string ids.
++OB_INLINE int ObTextDaaTIter::fast_compare_ids(const ObDatum &l, const ObDatum &r, int &cmp) const
++{
++  int ret = OB_SUCCESS;
++  if (FAST_ID_CMP_BINARY16 == fast_id_cmp_ && sr_cmp_binary16(l, r, cmp)) {
++  } else if (FAST_ID_CMP_UINT64 == fast_id_cmp_ && !l.is_null() && !r.is_null()) {
++    const uint64_t lv = l.get_uint64();
++    const uint64_t rv = r.get_uint64();
++    cmp = lv < rv ? -1 : (lv > rv ? 1 : 0);
++  } else {
++    ret = fast_id_cmp_func_(l, r, cmp, nullptr);
++  }
++  return ret;
++}
++
++int ObTextDaaTIter::do_one_merge_round(int64_t &count)
++{
++  return fast_merge_ ? fast_merge_round(count) : ObSRDaaTIterImpl::do_one_merge_round(count);
++}
++
++int ObTextDaaTIter::fast_merge_round(int64_t &count)
++{
++  int ret = OB_SUCCESS;
++  const int64_t dim_cnt = dim_iters_->count();
++  ObISRDaaTDimIter **dims = dim_iters_->get_data();
++  const ObDatum **ids = iter_domain_ids_.get_data();
++  double *relevances = fast_relevances_.get_data();
++  bool *active = fast_active_.get_data();
++  int64_t *round_idxes = next_round_iter_idxes_.get_data();
++  const double *dim_weights
++      = OB_NOT_NULL(iter_param_->dim_weights_) ? iter_param_->dim_weights_->get_data() : nullptr;
++
++  // advance the dimensions the previous document consumed (fill_merge_heap)
++  for (int64_t i = 0; OB_SUCC(ret) && i < next_round_cnt_; ++i) {
++    const int64_t idx = round_idxes[i];
++    ObTextRetrievalDaaTTokenIter *dim_iter = static_cast<ObTextRetrievalDaaTTokenIter *>(dims[idx]);
++    double score = 0.0;
++    if (OB_ISNULL(dim_iter)) {
++      ret = OB_ERR_UNEXPECTED;
++    } else if (OB_FAIL(dim_iter->next_score_and_id(score, ids[idx]))) {
++      if (OB_UNLIKELY(OB_ITER_END != ret)) {
++        LOG_WARN("fail to try load next batch dimension data", K(ret));
++      } else {
++        active[idx] = false;
++        ret = OB_SUCCESS;
++      }
++    } else {
++      relevances[idx] = OB_NOT_NULL(dim_weights)
++          ? score * iter_param_->field_boost_ * dim_weights[idx] : score;
++    }
++  }
++
++  int64_t first = -1;
++  if (OB_SUCC(ret)) {
++    next_round_cnt_ = 0;
++    // smallest current id; among equal ids the lowest dimension index
++    for (int64_t d = 0; OB_SUCC(ret) && d < dim_cnt; ++d) {
++      int cmp = 0;
++      if (!active[d]) {
++      } else if (first < 0) {
++        first = d;
++      } else if (OB_FAIL(fast_compare_ids(*ids[d], *ids[first], cmp))) {
++      } else if (cmp < 0) {
++        first = d;
++      }
++    }
++    if (OB_SUCC(ret) && first < 0) {
++      ret = OB_ITER_END;
++    }
++  }
++
++  if (OB_SUCC(ret)) {
++    // collect the dimensions on that id in ascending index order (collect_dims_by_id)
++    double relevance = 0.0;
++    int64_t matched_cnt = 0;
++    int64_t last = first;
++    for (int64_t d = first; OB_SUCC(ret) && d < dim_cnt; ++d) {
++      int cmp = 0;
++      if (!active[d]) {
++      } else if (d != first && OB_FAIL(fast_compare_ids(*ids[d], *ids[first], cmp))) {
++      } else if (0 == cmp) {
++        relevance += relevances[d];
++        ++matched_cnt;
++        round_idxes[next_round_cnt_++] = d;
++        last = d;
++      }
++    }
++    if (OB_SUCC(ret)) {
++      bool need_project = matched_cnt >= fast_should_match_;
++      const ObDatum *id_datum = ids[last];
++      if (OB_ISNULL(id_datum)) {
++        ret = OB_ERR_UNEXPECTED;
++      } else if (need_project && OB_FAIL(process_collected_row(*id_datum, relevance))) {
++      } else if (need_project && OB_FAIL(filter_on_demand(count, relevance, need_project))) {
++      } else if (need_project && OB_FAIL(cache_result(count, *id_datum, relevance))) {
++        if (OB_ITER_END != ret) {
++        }
++      }
++    }
++  }
++  return ret;
++}
++
+ void ObTextDaaTIter::reuse(const bool switch_tablet)
+ {
+   if ((OB_NOT_NULL(dim_iters_) && 0 == dim_iters_->count())) {
+@@ -63,6 +237,8 @@ void ObTextDaaTIter::reuse(const bool switch_tablet)
+     }
+   }
+   ObSRDaaTIterImpl::reuse(switch_tablet);
++  // every dimension is advanced again from the start (next_round_* was reset to all of them)
++  reset_fast_active();
+ }
+ 
+ int ObTextDaaTIter::pre_process()
+@@ -95,6 +271,8 @@ void ObTextBMWIter::reuse(const bool switch_tablet)
+ void ObTextBMWIter::reset()
+ {
+   bm25_param_estimator_.reset();
++  exhaustive_relevances_.reset();
++  exhaustive_active_.reset();
+   if (OB_NOT_NULL(dim_iters_)) {
+     for (int64_t i = 0; i < dim_iters_->count(); ++i) {
+       static_cast<ObTextRetrievalBlockMaxIter *>(dim_iters_->at(i))->reset();
+@@ -133,6 +311,145 @@ int ObTextBMWIter::get_next_rows(const int64_t capacity, int64_t &count)
+   return ret;
+ }
+ 
++// Block-max WAND pays off on long posting lists with skewed scores; on short lists its pivot
++// selection and block-max bookkeeping cost more than scoring every document. Below this many
++// postings in total, score them all (same result, see ObSRBMWIterImpl::exhaustive_top_k_search).
++bool ObTextBMWIter::use_exhaustive_top_k()
++{
++  static constexpr int64_t EXHAUSTIVE_TOP_K_MAX_POSTINGS = 100000;
++  bool use = OB_NOT_NULL(dim_iters_) && has_unit_weights();
++  int64_t total_postings = 0;
++  for (int64_t i = 0; use && i < dim_iters_->count(); ++i) {
++    const ObTextRetrievalBlockMaxIter *dim_iter
++        = static_cast<const ObTextRetrievalBlockMaxIter *>(dim_iters_->at(i));
++    int64_t token_doc_cnt = 0;
++    if (OB_ISNULL(dim_iter) || OB_SUCCESS != dim_iter->get_token_doc_cnt(token_doc_cnt)
++        || token_doc_cnt < 0) {
++      use = false;
++    } else {
++      total_postings += token_doc_cnt;
++    }
++  }
++  return use && total_postings <= EXHAUSTIVE_TOP_K_MAX_POSTINGS;
++}
++
++// Same scoring as ObSRBMWIterImpl::exhaustive_top_k_search (generic merge heap + collector +
++// process_collected_row), done in a direct loop like ObTextDaaTIter::fast_merge_round: the
++// unfinished dimensions are taken over from the merge heap left by build_top_k_heap(); each round
++// advances the dimensions the previous document consumed, finds the smallest id (ties: lowest
++// dimension index, the order the heap pops equal ids), sums their relevances in ascending
++// dimension order from 0.0 like ObSRDaaTInnerProductRelevanceCollector, and offers the document to
++// the top-k heap when at least should_match dimensions matched.
++int ObTextBMWIter::exhaustive_top_k_search()
++{
++  int ret = OB_SUCCESS;
++  int64_t should_match = 0;
++  const int64_t dim_cnt = OB_ISNULL(dim_iters_) ? 0 : dim_iters_->count();
++  if (OB_ISNULL(relevance_collector_) || OB_ISNULL(merge_heap_)
++      || !relevance_collector_->get_inner_product_should_match(should_match)) {
++    ret = ObSRBMWIterImpl::exhaustive_top_k_search();
++  } else if (exhaustive_active_.count() != dim_cnt
++             && (FALSE_IT(exhaustive_relevances_.reset()) || FALSE_IT(exhaustive_active_.reset())
++                 || FALSE_IT(exhaustive_relevances_.set_allocator(iter_allocator_))
++                 || OB_FAIL(exhaustive_relevances_.init(dim_cnt))
++                 || OB_FAIL(exhaustive_relevances_.prepare_allocate(dim_cnt))
++                 || FALSE_IT(exhaustive_active_.set_allocator(iter_allocator_))
++                 || OB_FAIL(exhaustive_active_.init(dim_cnt))
++                 || OB_FAIL(exhaustive_active_.prepare_allocate(dim_cnt)))) {
++  } else {
++    ObISRDaaTDimIter **dims = dim_iters_->get_data();
++    const ObDatum **ids = iter_domain_ids_.get_data();
++    double *relevances = exhaustive_relevances_.get_data();
++    bool *active = exhaustive_active_.get_data();
++    int64_t *round_idxes = next_round_iter_idxes_.get_data();
++    const double *dim_weights
++        = OB_NOT_NULL(iter_param_->dim_weights_) ? iter_param_->dim_weights_->get_data() : nullptr;
++    for (int64_t d = 0; d < dim_cnt; ++d) {
++      active[d] = false;
++    }
++    // build_top_k_heap() left one item (current id and weighted score) per unfinished dimension
++    while (OB_SUCC(ret) && !merge_heap_->empty()) {
++      const ObSRMergeItem *top_item = nullptr;
++      if (OB_FAIL(merge_heap_->top(top_item))) {
++      } else if (OB_ISNULL(top_item) || OB_UNLIKELY(top_item->iter_idx_ < 0 || top_item->iter_idx_ >= dim_cnt)) {
++        ret = OB_ERR_UNEXPECTED;
++      } else {
++        active[top_item->iter_idx_] = true;
++        relevances[top_item->iter_idx_] = top_item->relevance_;
++        ret = merge_heap_->pop();
++      }
++    }
++    next_round_cnt_ = 0;
++
++    while (OB_SUCC(ret)) {
++      // advance the dimensions the previous document consumed
++      for (int64_t i = 0; OB_SUCC(ret) && i < next_round_cnt_; ++i) {
++        const int64_t idx = round_idxes[i];
++        ObTextRetrievalBlockMaxIter *dim_iter = static_cast<ObTextRetrievalBlockMaxIter *>(dims[idx]);
++        double score = 0.0;
++        if (OB_ISNULL(dim_iter)) {
++          ret = OB_ERR_UNEXPECTED;
++        } else if (OB_FAIL(dim_iter->next_score_and_id(score, ids[idx]))) {
++          if (OB_ITER_END == ret) {
++            active[idx] = false;
++            ret = OB_SUCCESS;
++          }
++        } else {
++          relevances[idx] = OB_NOT_NULL(dim_weights)
++              ? score * iter_param_->field_boost_ * dim_weights[idx] : score;
++        }
++      }
++      next_round_cnt_ = 0;
++      // smallest current id; among equal ids the lowest dimension index
++      int64_t first = -1;
++      ObSRMergeItem first_item;
++      ObSRMergeItem item;
++      for (int64_t d = 0; OB_SUCC(ret) && d < dim_cnt; ++d) {
++        int64_t cmp = 0;
++        if (!active[d]) {
++        } else if (first < 0) {
++          first = d;
++        } else if (FALSE_IT(item.iter_idx_ = d)) {
++        } else if (FALSE_IT(first_item.iter_idx_ = first)) {
++        } else if (OB_FAIL(merge_cmp_.cmp(item, first_item, cmp))) {
++        } else if (cmp < 0) {
++          first = d;
++        }
++      }
++      if (OB_FAIL(ret)) {
++      } else if (first < 0) {
++        ret = OB_ITER_END;
++      } else {
++        double relevance = 0.0;
++        int64_t matched_cnt = 0;
++        int64_t last = first;
++        first_item.iter_idx_ = first;
++        for (int64_t d = first; OB_SUCC(ret) && d < dim_cnt; ++d) {
++          int64_t cmp = 0;
++          if (!active[d]) {
++          } else if (d != first && FALSE_IT(item.iter_idx_ = d)) {
++          } else if (d != first && OB_FAIL(merge_cmp_.cmp(item, first_item, cmp))) {
++          } else if (0 == cmp) {
++            relevance += relevances[d];
++            ++matched_cnt;
++            round_idxes[next_round_cnt_++] = d;
++            last = d;
++          }
++        }
++        if (OB_FAIL(ret)) {
++        } else if (OB_ISNULL(ids[last])) {
++          ret = OB_ERR_UNEXPECTED;
++        } else if (matched_cnt >= should_match && OB_FAIL(process_collected_row(*ids[last], relevance))) {
++        }
++      }
++    }
++    if (OB_ITER_END == ret) {
++      ret = OB_SUCCESS;
++    }
++  }
++  return ret;
++}
++
+ int ObTextBMWIter::init_before_wand_process()
+ {
+   int ret = OB_SUCCESS;
+diff --git a/src/storage/retrieval/ob_text_daat_iter.h b/src/storage/retrieval/ob_text_daat_iter.h
+index ef90a0f1..2aa7aa2a 100644
+--- a/src/storage/retrieval/ob_text_daat_iter.h
++++ b/src/storage/retrieval/ob_text_daat_iter.h
+@@ -55,7 +55,13 @@ public:
+   ObTextDaaTIter() : ObSRDaaTIterImpl(),
+       bm25_param_estimator_(),
+       mode_flag_(sql::ObMatchAgainstMode::NATURAL_LANGUAGE_MODE),
+-      function_lookup_mode_(false) {}
++      function_lookup_mode_(false),
++      fast_merge_(false),
++      fast_id_cmp_(FAST_ID_CMP_GENERIC),
++      fast_should_match_(0),
++      fast_id_cmp_func_(nullptr),
++      fast_relevances_(),
++      fast_active_() {}
+   virtual ~ObTextDaaTIter() { reset(); }
+ 
+   int init(const ObTextDaaTParam &param);
+@@ -63,11 +69,30 @@ public:
+   virtual void reset() override;
+ protected:
+   virtual int pre_process() override;
++  virtual int do_one_merge_round(int64_t &count) override;
++private:
++  // Fast merge (see do_one_merge_round): how the current doc ids of two dimensions are compared.
++  enum FastIdCmp : int8_t
++  {
++    FAST_ID_CMP_GENERIC = 0, // the merge heap's compare function
++    FAST_ID_CMP_BINARY16 = 1, // binary-collation strings: 16-byte values compared as two big-endian words
++    FAST_ID_CMP_UINT64 = 2,
++  };
++  int init_fast_merge(const ObTextDaaTParam &param);
++  int fast_merge_round(int64_t &count);
++  OB_INLINE int fast_compare_ids(const ObDatum &l, const ObDatum &r, int &cmp) const;
++  void reset_fast_active();
+ protected:
+   ObBM25ParamEstimator bm25_param_estimator_;
+   sql::ObMatchAgainstMode mode_flag_;
+   bool function_lookup_mode_;
+ private:
++  bool fast_merge_;
++  FastIdCmp fast_id_cmp_;
++  int64_t fast_should_match_;
++  common::ObDatumCmpFuncType fast_id_cmp_func_;
++  ObFixedArray<double, ObIAllocator> fast_relevances_; // current weighted score of each dimension
++  ObFixedArray<bool, ObIAllocator> fast_active_;       // dimension not yet exhausted
+   DISALLOW_COPY_AND_ASSIGN(ObTextDaaTIter);
+ };
+ 
+@@ -83,9 +108,13 @@ public:
+ protected:
+   virtual int get_next_rows(const int64_t capacity, int64_t &count) override;
+   virtual int init_before_wand_process() override;
++  virtual bool use_exhaustive_top_k() override;
++  virtual int exhaustive_top_k_search() override;
+ protected:
+   ObBM25ParamEstimator bm25_param_estimator_;
+ private:
++  ObFixedArray<double, ObIAllocator> exhaustive_relevances_; // current weighted score of each dimension
++  ObFixedArray<bool, ObIAllocator> exhaustive_active_;       // dimension not yet exhausted
+   DISALLOW_COPY_AND_ASSIGN(ObTextBMWIter);
+ };
+ 
+diff --git a/src/storage/retrieval/ob_text_retrieval_token_iter.cpp b/src/storage/retrieval/ob_text_retrieval_token_iter.cpp
+index db785b0c..2f6f9d78 100644
+--- a/src/storage/retrieval/ob_text_retrieval_token_iter.cpp
++++ b/src/storage/retrieval/ob_text_retrieval_token_iter.cpp
+@@ -17,6 +17,7 @@
+ #define USING_LOG_PREFIX STORAGE
+ 
+ #include "ob_text_retrieval_token_iter.h"
++#include "ob_sr_id_cmp.h"
+ #include "query/das/ob_das_iter_access.h"
+ #include "share/rc/ob_server_runtime.h"
+ #include "query/engine/expr/ob_expr_bm25.h"
+@@ -413,6 +414,7 @@ ObTextRetrievalDaaTTokenIter::ObTextRetrievalDaaTTokenIter()
+     relevance_(),
+     doc_id_(),
+     cmp_func_(nullptr),
++    binary16_id_(false),
+     is_inited_(false)
+ {
+ }
+@@ -436,6 +438,7 @@ int ObTextRetrievalDaaTTokenIter::init(const ObTextRetrievalScanIterParam &iter_
+       max_batch_size_ = OB_MAX(iter_param.eval_ctx_->max_batch_size_, 1);
+       common::ObDatumBasicFuncs *basic_funcs = ObDatumFuncs::get_basic_func(inv_scan_domain_id_col_->datum_meta_.type_, CS_TYPE_BINARY);
+       cmp_func_ = basic_funcs->null_first_cmp_;
++      binary16_id_ = sr_is_binary_string_id(inv_scan_domain_id_col_->datum_meta_.type_, CS_TYPE_BINARY);
+       if (OB_ISNULL(cmp_func_)) {
+         ret = OB_ERR_UNEXPECTED;
+       } else if (FALSE_IT(relevance_.set_allocator(allocator_))) {
+@@ -506,10 +509,13 @@ int ObTextRetrievalDaaTTokenIter::save_relevances_and_docids()
+     cur_idx_ = 0;
+     const ObDatumVector &relevance_datum = relevance_expr_->locate_expr_datumvector(*eval_ctx_);
+     const ObDatumVector &doc_id_datum = inv_scan_domain_id_col_->locate_expr_datumvector(*eval_ctx_);
++    const sql::ObBitVector *skip = token_iter_->get_skip();
++    const bool no_skip = skip->is_all_false(count_); // usual case: test the bit vector once
+     for (int64_t i = 0; OB_SUCC(ret) && i < count_; ++i) {
+-      if (OB_LIKELY(!token_iter_->get_skip()->at(i))) {
+-        relevance_[i] = relevance_datum.at(i)->get_double();
+-        if (OB_FAIL(doc_id_[i].from_datum(*doc_id_datum.at(i)))) {
++      if (OB_LIKELY(no_skip || !skip->at(i))) {
++        // i < count_ <= max_batch_size_, the size both arrays were allocated with
++        relevance_.get_data()[i] = relevance_datum.at(i)->get_double();
++        if (OB_FAIL(doc_id_.get_data()[i].from_datum(*doc_id_datum.at(i)))) {
+         }
+       }
+     }
+@@ -551,8 +557,12 @@ int ObTextRetrievalDaaTTokenIter::advance_to(const ObDatum &id_datum)
+   }
+   while (OB_SUCC(ret) && !find) {
+     if (cur_idx_ < count_) {
+-      if (OB_FAIL(cmp_func_(
+-              id_datum, doc_id_[cur_idx_].get_datum(), result, nullptr))) {
++      // in-batch scan: cur_idx_ < count_ <= array size
++      const ObDatum &curr_id = doc_id_.get_data()[cur_idx_].get_datum();
++      if (binary16_id_ && sr_cmp_binary16(id_datum, curr_id, result)) {
++      } else if (OB_FAIL(cmp_func_(id_datum, curr_id, result, nullptr))) {
++      }
++      if (OB_FAIL(ret)) {
+       } else if (result <= 0) {
+         find = true;
+       } else {
+@@ -583,7 +593,7 @@ int ObTextRetrievalDaaTTokenIter::get_curr_score(double &score) const
+   if (OB_UNLIKELY(cur_idx_ >= count_)) {
+     ret = OB_ARRAY_OUT_OF_RANGE;
+   } else if (relevance_expr_) {
+-    score = relevance_[cur_idx_];
++    score = relevance_.get_data()[cur_idx_];  // cur_idx_ < count_ <= array size
+   }
+   return ret;
+ }
+@@ -594,7 +604,7 @@ int ObTextRetrievalDaaTTokenIter::get_curr_id(const ObDatum *&id_datum) const
+   if (OB_UNLIKELY(cur_idx_ >= count_)) {
+     ret = OB_ARRAY_OUT_OF_RANGE;
+   } else {
+-    id_datum = &doc_id_[cur_idx_].get_datum();
++    id_datum = &doc_id_.get_data()[cur_idx_].get_datum();  // cur_idx_ < count_ <= array size
+   }
+   return ret;
+ }
+diff --git a/src/storage/retrieval/ob_text_retrieval_token_iter.h b/src/storage/retrieval/ob_text_retrieval_token_iter.h
+index 710cbba6..6449a8a5 100644
+--- a/src/storage/retrieval/ob_text_retrieval_token_iter.h
++++ b/src/storage/retrieval/ob_text_retrieval_token_iter.h
+@@ -142,6 +142,22 @@ public:
+     }
+     return ret;
+   }
++  OB_INLINE bool has_relevance_expr() const { return nullptr != relevance_expr_; }
++  // get_next_row() followed by get_curr_score() and get_curr_id(), with the same checks and
++  // results, for ObTextDaaTIter's per-posting merge loop (no virtual calls). Only used when
++  // has_relevance_expr(), so the score is always the saved relevance.
++  OB_INLINE int next_score_and_id(double &score, const ObDatum *&id_datum)
++  {
++    int ret = ObTextRetrievalDaaTTokenIter::get_next_row();
++    if (OB_FAIL(ret)) {
++    } else if (OB_UNLIKELY(cur_idx_ >= count_)) {
++      ret = OB_ARRAY_OUT_OF_RANGE;
++    } else {
++      score = relevance_.get_data()[cur_idx_];
++      id_datum = &doc_id_.get_data()[cur_idx_].get_datum();
++    }
++    return ret;
++  }
+ private:
+   int save_relevances_and_docids();
+   int save_docids();
+@@ -156,6 +172,7 @@ private:
+   ObFixedArray<double, ObIAllocator> relevance_; // when ~ObFixedArray(), wikll destory itself
+   ObFixedArray<ObDocIdExt, ObIAllocator> doc_id_;
+   common::ObDatumCmpFuncType cmp_func_;
++  bool binary16_id_; // cmp_func_ is the binary string compare: 16-byte ids compare inline
+   bool is_inited_;
+   DISALLOW_COPY_AND_ASSIGN(ObTextRetrievalDaaTTokenIter);
+ };
+@@ -184,6 +201,23 @@ public:
+   virtual bool in_shallow_status() const override;
+   // currently, for text retrieval, total_doc_cnt and token_doc_cnt is required before block max calculation
+   int init_block_max_iter(const int64_t total_doc_cnt, const double avg_doc_token_cnt);
++  // number of documents containing the token (available once the first row was fetched)
++  int get_token_doc_cnt(int64_t &token_doc_cnt) const { return token_iter_.get_token_doc_cnt(token_doc_cnt); }
++  // get_next_row() followed by get_curr_score() and get_curr_id(), with the same checks and
++  // results, for ObTextBMWIter's exhaustive top-k loop (no virtual calls).
++  OB_INLINE int next_score_and_id(double &score, const ObDatum *&id_datum)
++  {
++    int ret = OB_SUCCESS;
++    if (OB_UNLIKELY(!is_inited_)) {
++      ret = OB_NOT_INIT;
++    } else if (OB_UNLIKELY(in_shallow_status_)) {
++      ret = OB_ERR_UNEXPECTED;
++    } else if (OB_FAIL(token_iter_.next_score_and_id(score, curr_id_))) {
++    } else {
++      id_datum = curr_id_;
++    }
++    return ret;
++  }
+ private:
+   int calc_dim_max_score(
+       const ObBlockMaxScoreIterParam &block_max_iter_param,
